@@ -595,9 +595,9 @@ impl ControlScreens {
         if key != 0 {
             let at = other + 0x34 + 4 * selected;
             let rejected = u32::from_le_bytes([img[at], img[at + 1], img[at + 2], img[at + 3]]);
-            for i in 0..8 {
-                if key == self.keys[i] {
-                    self.keys[i] = 0;
+            for entry in &mut self.keys {
+                if key == *entry {
+                    *entry = 0;
                     continue;
                 }
                 if key == rejected {

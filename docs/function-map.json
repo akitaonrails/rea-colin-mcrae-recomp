@@ -229,6 +229,7 @@
       "live_files": [
         "crates/cmr-core/src/car_reset.rs",
         "crates/cmr-core/src/car_vs_car_collision.rs",
+        "crates/cmr-core/src/gameplay_session.rs",
         "crates/cmr-core/src/race_participants.rs",
         "crates/cmr-formats/src/pe_compiled_initializer.rs"
       ],
@@ -2154,14 +2155,17 @@
       "size": 80,
       "name": "FUN_0041b110",
       "category": "core_game",
-      "status": "non_core_omitted",
+      "status": "verified_1to1",
       "callees": [],
       "callers": [
         "0x0043afd0"
       ],
-      "live_files": [],
+      "live_files": [
+        "crates/cmr-app/src/lib.rs",
+        "crates/cmr-core/src/gameplay_session.rs"
+      ],
       "test_files": [],
-      "notes": "2-player split-screen control preparation.",
+      "notes": "2-player split-screen control preparation (KeyboardDriver record 1 -> GameplaySession::set_p2_controls in cmr-app).",
       "manual_override": true
     },
     {
@@ -7099,7 +7103,7 @@
         "crates/cmr-platform-sdl3/src/lib.rs"
       ],
       "test_files": [],
-      "notes": "Force-feedback effect update (FfbRumbleMixer: decaying collision accumulator FUN_004330c0/00433ac0 + engine vibration FUN_00433ec0) wired live into SDL3 dual-motor rumble.",
+      "notes": "Force-feedback effect update (FfbRumbleMixer: decaying collision accumulator FUN_004330c0/00433ac0 + engine vibration FUN_00433ec0) wired live into SDL3 dual-motor rumble and SDL_Haptic USB wheel/joystick.",
       "manual_override": true
     },
     {
@@ -9399,7 +9403,7 @@
       "size": 288,
       "name": "FUN_00442740",
       "category": "core_game",
-      "status": "implemented_unwired",
+      "status": "verified_1to1",
       "callees": [
         "0x0043f250",
         "0x0043f600",
@@ -9414,11 +9418,14 @@
       ],
       "live_files": [
         "crates/cmr-core/src/car_vs_car_collision.rs",
+        "crates/cmr-core/src/gameplay_session.rs",
         "crates/cmr-core/src/race_participants.rs",
         "crates/cmr-core/src/race_state.rs"
       ],
-      "test_files": [],
-      "notes": "Car-vs-car OBB collision reconstructed in cmr-core::car_vs_car_collision; not active in 1P.",
+      "test_files": [
+        "crates/cmr-core/src/gameplay_session.rs"
+      ],
+      "notes": "Car-vs-car OBB collision (cmr-core::car_vs_car_collision::resolve_car_vs_car_collision_442740) wired live in GameplaySession and cmr-app for 2-player split-screen.",
       "manual_override": true
     },
     {
@@ -10138,7 +10145,7 @@
       "size": 400,
       "name": "FUN_004447d0",
       "category": "core_game",
-      "status": "wired_live",
+      "status": "verified_1to1",
       "callees": [
         "0x0041a800",
         "0x0041a880",
@@ -10156,7 +10163,9 @@
         "crates/cmr-core/src/cockpit_interior.rs",
         "crates/cmr-video/src/software_stage_scene.rs"
       ],
-      "test_files": []
+      "test_files": [],
+      "notes": "3D driver-seat cockpit interior per-tick pose orchestrator (CockpitInteriorState::step_4447d0 + StageCockpitResources in cmr-app).",
+      "manual_override": true
     },
     {
       "address": "0x00444960",
@@ -10224,7 +10233,7 @@
       "size": 2288,
       "name": "FUN_00445390",
       "category": "core_game",
-      "status": "wired_live",
+      "status": "verified_1to1",
       "callees": [],
       "callers": [
         "0x00444bd0"
@@ -10233,7 +10242,9 @@
         "crates/cmr-app/src/lib.rs",
         "crates/cmr-core/src/cockpit_interior.rs"
       ],
-      "test_files": []
+      "test_files": [],
+      "notes": "Per-car 3D cockpit interior setup table across all 14 cars (COCKPIT_SPECS in cmr-core::cockpit_interior).",
+      "manual_override": true
     },
     {
       "address": "0x00445c80",
@@ -10307,7 +10318,7 @@
       "size": 2640,
       "name": "FUN_00445f70",
       "category": "core_game",
-      "status": "wired_live",
+      "status": "verified_1to1",
       "callees": [
         "0x0048dfe0",
         "0x00492770",
@@ -10320,7 +10331,9 @@
       "live_files": [
         "crates/cmr-core/src/cockpit_interior.rs"
       ],
-      "test_files": []
+      "test_files": [],
+      "notes": "RHD/LHD driver left/right arm steering-rim tracking and 4-state gear-shift/handbrake reach (cmr-core::cockpit_interior).",
+      "manual_override": true
     },
     {
       "address": "0x004469c0",
@@ -10328,7 +10341,7 @@
       "size": 640,
       "name": "FUN_004469c0",
       "category": "core_game",
-      "status": "wired_live",
+      "status": "verified_1to1",
       "callees": [
         "0x00492810"
       ],
@@ -10338,7 +10351,9 @@
       "live_files": [
         "crates/cmr-core/src/cockpit_interior.rs"
       ],
-      "test_files": []
+      "test_files": [],
+      "notes": "30-entry wet-weather windshield wiper sweep animation curve (WIPER_CURVE_30 in cmr-core::cockpit_interior).",
+      "manual_override": true
     },
     {
       "address": "0x00446c40",
@@ -10528,7 +10543,7 @@
       "size": 368,
       "name": "FUN_00447cf0",
       "category": "core_game",
-      "status": "wired_live",
+      "status": "verified_1to1",
       "callees": [
         "0x00447e60"
       ],
@@ -10538,7 +10553,9 @@
       "live_files": [
         "crates/cmr-core/src/cockpit_interior.rs"
       ],
-      "test_files": []
+      "test_files": [],
+      "notes": "3D driver-seat cockpit camera eye transform with 0.1m near clip (cockpit_camera_world_447cf0).",
+      "manual_override": true
     },
     {
       "address": "0x00447e60",
@@ -15077,6 +15094,7 @@
         "0x0046d5d0"
       ],
       "live_files": [
+        "crates/cmr-core/src/race_state.rs",
         "crates/cmr-core/src/replay.rs"
       ],
       "test_files": []
@@ -15294,6 +15312,7 @@
         "0x0046d870"
       ],
       "live_files": [
+        "crates/cmr-core/src/race_state.rs",
         "crates/cmr-core/src/replay.rs"
       ],
       "test_files": []
@@ -15450,6 +15469,7 @@
       ],
       "live_files": [
         "crates/cmr-core/src/gameplay_session.rs",
+        "crates/cmr-core/src/race_state.rs",
         "crates/cmr-core/src/replay.rs"
       ],
       "test_files": [],
@@ -28738,7 +28758,8 @@
         "crates/cmr-core/src/intro_video.rs",
         "crates/cmr-core/src/school_menu.rs",
         "crates/cmr-core/src/video_player.rs",
-        "crates/cmr-formats/src/avi.rs"
+        "crates/cmr-formats/src/avi.rs",
+        "crates/cmr-video/src/avi_player.rs"
       ],
       "test_files": []
     },
@@ -28763,7 +28784,8 @@
         "0x004af8a0"
       ],
       "live_files": [
-        "crates/cmr-core/src/video_player.rs"
+        "crates/cmr-core/src/video_player.rs",
+        "crates/cmr-video/src/avi_player.rs"
       ],
       "test_files": []
     },
@@ -28815,7 +28837,8 @@
       ],
       "live_files": [
         "crates/cmr-core/src/intro_video.rs",
-        "crates/cmr-core/src/video_player.rs"
+        "crates/cmr-core/src/video_player.rs",
+        "crates/cmr-video/src/avi_player.rs"
       ],
       "test_files": []
     },
@@ -28834,7 +28857,8 @@
       ],
       "live_files": [
         "crates/cmr-core/src/intro_video.rs",
-        "crates/cmr-core/src/video_player.rs"
+        "crates/cmr-core/src/video_player.rs",
+        "crates/cmr-video/src/avi_player.rs"
       ],
       "test_files": []
     },
@@ -28851,7 +28875,8 @@
       ],
       "live_files": [
         "crates/cmr-core/src/intro_video.rs",
-        "crates/cmr-core/src/video_player.rs"
+        "crates/cmr-core/src/video_player.rs",
+        "crates/cmr-video/src/avi_player.rs"
       ],
       "test_files": []
     },
@@ -28884,7 +28909,8 @@
         "0x004afa00"
       ],
       "live_files": [
-        "crates/cmr-core/src/video_player.rs"
+        "crates/cmr-core/src/video_player.rs",
+        "crates/cmr-video/src/avi_player.rs"
       ],
       "test_files": []
     },
@@ -31879,11 +31905,10 @@
       ],
       "live_files": [
         "crates/cmr-app/src/lib.rs",
-        "crates/cmr-core/src/frontend_screen_frame.rs"
-      ],
-      "test_files": [
+        "crates/cmr-core/src/frontend_screen_frame.rs",
         "crates/cmr-video/src/software_root_menu_session.rs"
-      ]
+      ],
+      "test_files": []
     },
     {
       "address": "0x004c1c30",
@@ -32722,12 +32747,11 @@
         "0x004c46c0"
       ],
       "live_files": [
-        "crates/cmr-app/src/lib.rs"
-      ],
-      "test_files": [
+        "crates/cmr-app/src/lib.rs",
         "crates/cmr-core/src/frontend_screen_bitmaps.rs",
         "crates/cmr-video/src/software_root_menu_session.rs"
-      ]
+      ],
+      "test_files": []
     },
     {
       "address": "0x004c4820",
@@ -32735,15 +32759,17 @@
       "size": 128,
       "name": "FUN_004c4820",
       "category": "core_game",
-      "status": "implemented_unwired",
+      "status": "wired_live",
       "callees": [],
       "callers": [
         "0x004c4920"
       ],
-      "live_files": [],
-      "test_files": [
+      "live_files": [
         "crates/cmr-core/src/frontend_screen_bitmaps.rs"
-      ]
+      ],
+      "test_files": [],
+      "notes": "Front-end screen bitmap slot resolver in cmr-core::frontend_screen_bitmaps.",
+      "manual_override": true
     },
     {
       "address": "0x004c48a0",
@@ -32849,7 +32875,7 @@
       "size": 432,
       "name": "FUN_004c4ad0",
       "category": "core_game",
-      "status": "implemented_unwired",
+      "status": "wired_live",
       "callees": [
         "0x00495ed0",
         "0x00499230",
@@ -32861,11 +32887,13 @@
       "callers": [
         "0x004c0b70"
       ],
-      "live_files": [],
-      "test_files": [
+      "live_files": [
         "crates/cmr-core/src/frontend_screen_bitmaps.rs",
         "crates/cmr-video/src/software_root_menu_session.rs"
-      ]
+      ],
+      "test_files": [],
+      "notes": "Front-end 150 flag-frame loader in cmr-core::frontend_screen_bitmaps and cmr-video::software_root_menu_session.",
+      "manual_override": true
     },
     {
       "address": "0x004c4c80",
@@ -32940,11 +32968,11 @@
         "0x004c76c0"
       ],
       "live_files": [
-        "crates/cmr-core/src/frontend_screen_frame.rs"
-      ],
-      "test_files": [
         "crates/cmr-core/src/frontend_screen_frame.rs",
         "crates/cmr-video/src/software_root_menu_session.rs"
+      ],
+      "test_files": [
+        "crates/cmr-core/src/frontend_screen_frame.rs"
       ]
     },
     {

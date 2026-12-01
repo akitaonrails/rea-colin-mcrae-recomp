@@ -758,9 +758,9 @@ fn championship(
         painter.text(x, y, &position, PauseFont::Title, color, 0x22)?;
         let x = l.championship_name_x;
         painter.text(x, y, row.name, PauseFont::Result, color, 0x21)?;
-        for column in 0..columns {
+        for (column, &pt) in row.points.iter().enumerate().take(columns) {
             let points = if column <= country {
-                c_format(b"%02d", &[FormatArg::Int(i64::from(row.points[column]))])
+                c_format(b"%02d", &[FormatArg::Int(i64::from(pt))])
             } else {
                 b"-".to_vec()
             };

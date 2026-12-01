@@ -8,6 +8,7 @@ use cmr_core::display_contract::IndexedVideoBackendProbe;
 use cmr_core::surface::IndexedSurface;
 use cmr_formats::riff_palette::PaletteEntry;
 
+pub mod avi_player;
 pub mod c3d_software;
 mod c3d_software_backend;
 pub mod c3d_software_raster;

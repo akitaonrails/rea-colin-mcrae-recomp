@@ -734,11 +734,11 @@ fn settle(o: &mut MovingObject, n: [i32; 3], trig: &[i32]) -> SettleChoice {
         }
         if matches!(best, Some(1) | None) { n } else { t }
     } else {
-        for i in 0..3 {
+        for (i, row) in o.rows.iter().copied().enumerate() {
             if !fpos(i) {
                 continue;
             }
-            let dd = dot(o.rows[i], n);
+            let dd = dot(row, n);
             if dd < 0 && !fneg(i) {
                 continue;
             }

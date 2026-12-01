@@ -314,6 +314,15 @@ pub struct GameplaySession<'a> {
     active_ghost: Option<crate::replay::TimeTrialGhostRecording>,
     /// 25 Hz race-tick counter since `"GO!"` for ghost recording & playback.
     ghost_tick: u32,
+    /// Player 2 deterministic race state when 2-player split-screen (`DAT_00550c08 == 2`)
+    /// is active (`FUN_00401060`).
+    race_p2: Option<RaceState>,
+    /// Injected per-frame controls for Player 2 (`FUN_0041b110`).
+    p2_controls: Controls,
+    /// Cross-tick car-vs-car collision session state (`DAT_00552f5c`, `FUN_00442740`).
+    car_vs_car_session: crate::car_vs_car_collision::CarVsCarSessionState,
+    /// Optional explicit 2-player split-screen override (falls back to `FUN_00401060`).
+    two_player_override: Option<bool>,
 }
 
 /// Live per-tick RLE input recorder (`FUN_0046d8f0`), periodic mid-stage seek
@@ -363,6 +372,7 @@ impl StageReplayRecorder {
         if self.start_race.is_none() {
             self.start_race = Some(race_before.clone());
         }
+        #[allow(unknown_lints, clippy::manual_is_multiple_of)]
         if self.total_ticks % Self::KEYFRAME_INTERVAL == 0
             && self.keyframes.len() < Self::MAX_KEYFRAMES
         {
@@ -1091,7 +1101,87 @@ impl<'a> GameplaySession<'a> {
             ghost_recorder: crate::replay::SnapshotCarLane::new(),
             active_ghost: None,
             ghost_tick: 0,
+            race_p2: None,
+            p2_controls: Controls::default(),
+            car_vs_car_session: crate::car_vs_car_collision::CarVsCarSessionState::default(),
+            two_player_override: None,
         }
+    }
+
+    /// Whether 2-player split-screen (`DAT_00550c08 == 2`) is active (`FUN_00401060`).
+    #[must_use]
+    pub fn is_two_player_split_screen(&self) -> bool {
+        self.two_player_override.unwrap_or_else(|| {
+            crate::car_vs_car_collision::is_two_player_mode_401060(
+                self.session.event().cfg.mode_166,
+                i32::from(self.session.event().globals.school_d3ca88),
+            )
+        })
+    }
+
+    /// Explicitly enable, disable, or clear the 2-player split-screen override.
+    pub fn set_two_player_split_screen(&mut self, enabled: Option<bool>) {
+        self.two_player_override = enabled;
+        if !self.is_two_player_split_screen() {
+            self.race_p2 = None;
+            self.car_vs_car_session = crate::car_vs_car_collision::CarVsCarSessionState::default();
+        }
+    }
+
+    /// Set Player 2's per-frame controls (`FUN_0041b110`).
+    pub fn set_p2_controls(&mut self, controls: Controls) {
+        self.p2_controls = controls;
+    }
+
+    /// Explicitly seed Player 2's initial [`CarState`] (used by tests or custom grids).
+    pub fn set_car_p2(&mut self, car: CarState) {
+        self.race_p2 = Some(RaceState::new(car));
+    }
+
+    /// Return Player 2's live [`CarState`] when 2-player split-screen is active.
+    #[must_use]
+    pub fn car_p2(&self) -> Option<CarState> {
+        if self.is_two_player_split_screen() {
+            self.race_p2.as_ref().map(RaceState::car)
+        } else {
+            None
+        }
+    }
+
+    fn ensure_p2_race_initialized(&mut self) {
+        if self.race_p2.is_some() {
+            return;
+        }
+        let mut p2 = self.stage_start;
+        let [forward, _up, left] = p2.motion.basis;
+        // Stagger Car 1 3.0 m laterally and 4.0 m behind Car 0 on the start grid.
+        let lateral = left.scale(Fixed16::from_raw(0x0003_0000));
+        let longitudinal = forward.scale(Fixed16::from_raw(-0x0004_0000));
+        p2.position = p2.position.add(lateral).add(longitudinal);
+        self.race_p2 = Some(RaceState::new(p2));
+    }
+
+    /// Serialize the recorded stage replay into a canonical `116,574`-byte `.SSR`
+    /// single-frame replay buffer (`FUN_0046de00`).
+    #[must_use]
+    pub fn export_stage_replay_ssr_bytes(&self, car_idx: u8) -> Option<Vec<u8>> {
+        let start_race = self.stage_replay.start_race.as_ref()?;
+        if self.stage_replay.runs.is_empty() {
+            return None;
+        }
+        let mut region_a = Box::new([0u8; crate::replay::REPLAY_INITIAL_STATE_BYTES]);
+        start_race
+            .car()
+            .write_to_replay_region_a_46d370(&mut region_a);
+        let act_runs: Vec<(crate::replay::ReplayActuators, u32)> = self
+            .stage_replay
+            .runs
+            .iter()
+            .map(|&(ctl, count)| (ctl.to_replay_actuators(), count))
+            .collect();
+        Some(crate::replay::serialize_single_frame_ssr_46de00(
+            car_idx, &region_a, &act_runs,
+        ))
     }
 
     /// Install (or clear) the Time-Trial ghost recording played back during
@@ -1121,10 +1211,10 @@ impl<'a> GameplaySession<'a> {
         if finish_centiseconds == 0 || self.ghost_recorder.keyframes().len() < 2 {
             return None;
         }
-        if let Some(existing) = self.active_ghost.as_ref() {
-            if finish_centiseconds >= existing.best_time_centiseconds {
-                return None;
-            }
+        if let Some(existing) = self.active_ghost.as_ref()
+            && finish_centiseconds >= existing.best_time_centiseconds
+        {
+            return None;
         }
         Some(crate::replay::TimeTrialGhostRecording {
             best_time_centiseconds: finish_centiseconds,
@@ -1748,6 +1838,8 @@ impl<'a> GameplaySession<'a> {
         self.reset_ghost_recorder();
         self.reset_pacenote_arrows(progress.cursor());
         self.reset_start_sequence();
+        self.race_p2 = None;
+        self.car_vs_car_session = crate::car_vs_car_collision::CarVsCarSessionState::default();
     }
 
     /// Note when a race hands back to the menu band.
@@ -1783,11 +1875,14 @@ impl<'a> GameplaySession<'a> {
             self.stage_replay.clear();
             self.reset_ghost_recorder();
             self.reset_pacenote_arrows(progress.cursor());
+            self.race_p2 = None;
+            self.car_vs_car_session = crate::car_vs_car_collision::CarVsCarSessionState::default();
         }
         let mut driving_sample = if self.session.current().id() == 5 && !pause.enter_pause {
             self.start_sequence_pre_drive(&mut controls);
             let race_before = self.race.clone();
-            let sample = if self.wheel.is_some() {
+            let prev_p1_xz = PreviousCarXz::capture(race_before.car().position);
+            let mut sample = if self.wheel.is_some() {
                 let mut sample = self.four_wheel_drive(&controls)?;
                 if let Err(error) = self.four_wheel_tail(&controls, progress, &mut sample) {
                     self.race = race_before;
@@ -1800,6 +1895,10 @@ impl<'a> GameplaySession<'a> {
                 }
                 self.race.step(&controls, &self.params)
             };
+            if self.is_two_player_split_screen() {
+                self.step_two_player_plain(prev_p1_xz)?;
+                sample.car = self.race.car();
+            }
             self.stage_replay.record_tick(&race_before, controls);
             self.record_ghost_tick();
             Some(sample)
@@ -1893,6 +1992,8 @@ impl<'a> GameplaySession<'a> {
             self.stage_replay.clear();
             self.reset_ghost_recorder();
             self.reset_pacenote_arrows(progress.cursor());
+            self.race_p2 = None;
+            self.car_vs_car_session = crate::car_vs_car_collision::CarVsCarSessionState::default();
         }
         let mut driving_sample = if self.session.current().id() == 5 && !pause.enter_pause {
             self.start_sequence_pre_drive(&mut controls);
@@ -1979,6 +2080,14 @@ impl<'a> GameplaySession<'a> {
                 }
             }
             sample.car = self.race.car();
+            if self.is_two_player_split_screen() {
+                self.step_two_player_with_static_collision(
+                    previous_center_xz,
+                    parsed,
+                    damage_owner,
+                )?;
+                sample.car = self.race.car();
+            }
             if four_wheel {
                 if let Err(error) = self.four_wheel_tail(&controls, progress, &mut sample) {
                     self.race = race_before;
@@ -2396,6 +2505,9 @@ impl<'a> GameplaySession<'a> {
         match self.start_phase_57b0ac {
             2 => {
                 self.race.hold_start_line_neutral();
+                if let Some(race_p2) = self.race_p2.as_mut() {
+                    race_p2.hold_start_line_neutral();
+                }
                 sample.centiseconds = 0;
                 sample.car = self.race.car();
                 self.start_timer_57b048 = self.start_timer_57b048.saturating_sub(1);
@@ -2407,6 +2519,9 @@ impl<'a> GameplaySession<'a> {
             }
             4 => {
                 self.race.hold_start_line_neutral();
+                if let Some(race_p2) = self.race_p2.as_mut() {
+                    race_p2.hold_start_line_neutral();
+                }
                 sample.centiseconds = 0;
                 self.start_timer_57b048 = self.start_timer_57b048.saturating_sub(1);
                 let timer = self.start_timer_57b048;
@@ -2430,8 +2545,14 @@ impl<'a> GameplaySession<'a> {
                         .push(crate::audio_music_cues::CountdownCue::Go);
                     if let Some(wheel) = self.wheel.as_ref() {
                         self.race.launch_from_start_line_407590(wheel);
+                        if let Some(race_p2) = self.race_p2.as_mut() {
+                            race_p2.launch_from_start_line_407590(wheel);
+                        }
                     } else {
                         self.race.set_gear_43a(1);
+                        if let Some(race_p2) = self.race_p2.as_mut() {
+                            race_p2.set_gear_43a(1);
+                        }
                     }
                     self.start_phase_57b0ac = 5;
                     self.start_timer_57b048 = 19;
@@ -2446,6 +2567,212 @@ impl<'a> GameplaySession<'a> {
             }
             _ => {}
         }
+    }
+
+    fn prepare_p2_controls(&mut self) -> Controls {
+        let mut ctl = self.p2_controls;
+        if self.start_sequence_enabled
+            && !self.session.event().globals.school_d3ca88
+            && self.school.is_none()
+            && (self.start_phase_57b0ac == 2 || self.start_phase_57b0ac == 4)
+        {
+            ctl.raw_steer = crate::vehicle_dynamics::RawSteer::default();
+            ctl.steer_rate = 0;
+            ctl.raw_pedals.brake_308 = 0;
+            ctl.handbrake = true;
+            ctl.raw_gear_command_314 = 0;
+            ctl.forward_force = Fixed16::ZERO;
+            if let Some(race_p2) = self.race_p2.as_mut() {
+                race_p2.hold_start_line_neutral();
+            }
+        }
+        ctl
+    }
+
+    fn step_two_player_plain(
+        &mut self,
+        prev_p1_xz: PreviousCarXz,
+    ) -> Result<(), WheelPostprocessError> {
+        self.ensure_p2_race_initialized();
+        let p2_ctl = self.prepare_p2_controls();
+        let mut race_p2 = self.race_p2.take().expect("initialized");
+        let prev_p2_xz = PreviousCarXz::capture(race_p2.car().position);
+        if let Some(wheel) = self.wheel.as_ref() {
+            let _ = race_p2.step_with_all_four_wheels(&p2_ctl, wheel)?;
+            race_p2.animate_wheel_spin(&p2_ctl, wheel);
+            race_p2.animate_wheel_wobble(wheel);
+            if let Some(geometry) = self.ground_geometry {
+                let mut config = |_lane: usize| Ok::<u8, std::convert::Infallible>(0);
+                race_p2.run_ground_pass(
+                    wheel.lane_time_step,
+                    &mut geometry.eight_lane_providers(),
+                    &mut config,
+                )?;
+                race_p2.animate_suspension(wheel);
+            }
+        } else {
+            let _ = race_p2.step(&p2_ctl, &self.params);
+        }
+        let mass_48 = self
+            .wheel
+            .as_ref()
+            .map_or(1200 << 16, |w| w.angular.momentum.moment_scale.raw());
+        let mut car_a =
+            self.race
+                .car()
+                .to_car_vs_car_state(prev_p1_xz, mass_48, [0, -1, -1, -1], 0);
+        let mut car_b = race_p2
+            .car()
+            .to_car_vs_car_state(prev_p2_xz, mass_48, [0, -1, -1, -1], 1);
+        let mode_d3ca88 = i32::from(self.session.event().globals.school_d3ca88);
+        let mut noop_owner = crate::static_collision_kernel::NoStaticDamageOwner;
+        let _ = crate::car_vs_car_collision::resolve_car_vs_car_collision_442740(
+            &mut car_a,
+            &mut car_b,
+            &mut self.car_vs_car_session,
+            mode_d3ca88,
+            2,
+            &mut noop_owner,
+        );
+        let mut updated_a = self.race.car();
+        updated_a.apply_car_vs_car_state(&car_a);
+        self.race.set_car(updated_a);
+        let mut updated_b = race_p2.car();
+        updated_b.apply_car_vs_car_state(&car_b);
+        race_p2.set_car(updated_b);
+        self.race_p2 = Some(race_p2);
+        Ok(())
+    }
+
+    fn step_two_player_with_static_collision<D: StaticDamageOwner>(
+        &mut self,
+        prev_p1_xz: PreviousCarXz,
+        parsed: &ParsedStaticCollisionScene,
+        damage_owner: &mut D,
+    ) -> Result<(), StaticGameplayAdvanceError<D::Error>> {
+        self.ensure_p2_race_initialized();
+        let p2_ctl = self.prepare_p2_controls();
+        let mut race_p2 = self.race_p2.take().expect("initialized");
+        let prev_p2_xz = PreviousCarXz::capture(race_p2.car().position);
+        if let Some(wheel) = self.wheel.as_ref() {
+            let _ = race_p2
+                .step_with_all_four_wheels(&p2_ctl, wheel)
+                .map_err(StaticGameplayAdvanceError::Wheel)?;
+        } else {
+            let _ = race_p2.step(&p2_ctl, &self.params);
+        }
+        let mut noop_owner = crate::static_collision_kernel::NoStaticDamageOwner;
+        let _ = race_p2.resolve_static_collision_after_step(prev_p2_xz, parsed, &mut noop_owner);
+
+        let cells_for = |pos: Vec3| -> [i16; 4] {
+            crate::live_static_collision_car_frame::build_active_cell_record(
+                &parsed.grid,
+                &parsed.main_cell_centers,
+                pos,
+            )
+            .map_or([-1, -1, -1, -1], |rec| {
+                crate::live_static_collision_car_frame::derive_active_cells(
+                    crate::live_static_collision_car_frame::ActiveCellInput {
+                        primary: rec.primary,
+                        position: pos,
+                        primary_center_x: rec.primary_center_x,
+                        primary_center_z: rec.primary_center_z,
+                        half_cell: rec.half_cell,
+                        row_stride: rec.row_stride,
+                    },
+                )
+            })
+        };
+        let cells_a = cells_for(self.race.car().position);
+        let cells_b = cells_for(race_p2.car().position);
+        let mass_48 = self
+            .wheel
+            .as_ref()
+            .map_or(1200 << 16, |w| w.angular.momentum.moment_scale.raw());
+        let mut car_a = self
+            .race
+            .car()
+            .to_car_vs_car_state(prev_p1_xz, mass_48, cells_a, 0);
+        let mut car_b = race_p2
+            .car()
+            .to_car_vs_car_state(prev_p2_xz, mass_48, cells_b, 1);
+        let mode_d3ca88 = i32::from(self.session.event().globals.school_d3ca88);
+        let enabled = self.damage_enabled();
+        let school_material_capture = self.session.event().globals.school_d3ca88;
+        let mut owner = CrashDamageOwner {
+            inner: damage_owner,
+            school: school_material_capture,
+            damage: self.car_damage.as_mut().filter(|_| enabled),
+            impacts: Vec::new(),
+        };
+        let cvc_res = crate::car_vs_car_collision::resolve_car_vs_car_collision_442740(
+            &mut car_a,
+            &mut car_b,
+            &mut self.car_vs_car_session,
+            mode_d3ca88,
+            2,
+            &mut owner,
+        )
+        .map_err(|e| {
+            StaticGameplayAdvanceError::Collision(LiveStaticCollisionStepError::MovingObject(
+                crate::moving_object_collision::MovingObjectCollisionError::Damage(e),
+            ))
+        });
+        let committed = std::mem::take(&mut owner.impacts);
+        match cvc_res {
+            Ok(Some(resolved)) => {
+                self.commit_static_damage(&committed, &[]);
+                for ev in resolved.events {
+                    if let crate::static_collision_response::StaticResponseEvent::MaterialImpact {
+                        severity,
+                        world_contact,
+                        material,
+                    } = ev
+                    {
+                        self.last_static_impacts
+                            .push(crate::race_state::StaticMaterialImpact {
+                                severity: severity.raw(),
+                                world_contact: [
+                                    world_contact.x.raw(),
+                                    world_contact.y.raw(),
+                                    world_contact.z.raw(),
+                                ],
+                                material,
+                            });
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.race_p2 = Some(race_p2);
+                return Err(err);
+            }
+        }
+        let mut updated_a = self.race.car();
+        updated_a.apply_car_vs_car_state(&car_a);
+        self.race.set_car(updated_a);
+        let mut updated_b = race_p2.car();
+        updated_b.apply_car_vs_car_state(&car_b);
+        race_p2.set_car(updated_b);
+
+        if let Some(wheel) = self.wheel.as_ref() {
+            race_p2.animate_wheel_spin(&p2_ctl, wheel);
+            race_p2.animate_wheel_wobble(wheel);
+            if let Some(geometry) = self.ground_geometry {
+                let mut config = |_lane: usize| Ok::<u8, std::convert::Infallible>(0);
+                if let Err(err) = race_p2.run_ground_pass(
+                    wheel.lane_time_step,
+                    &mut geometry.eight_lane_providers(),
+                    &mut config,
+                ) {
+                    self.race_p2 = Some(race_p2);
+                    return Err(StaticGameplayAdvanceError::Wheel(err));
+                }
+                race_p2.animate_suspension(wheel);
+            }
+        }
+        self.race_p2 = Some(race_p2);
+        Ok(())
     }
 
     /// Attach loaded `intro.rsp` (`DAT_005ef444`) and/or `exit.rsp` (`DAT_005ef440`)
@@ -4223,5 +4550,76 @@ mod tests {
         );
         assert_eq!(session.car().position.x.raw(), paused_x);
         session.set_stage_replay_paused(false);
+    }
+
+    #[test]
+    fn stage_replay_exports_valid_116526_byte_ssr_round_trip() {
+        let nodes = vec![
+            CatNode {
+                position: [1 << 16, 0, 0],
+                direction: [1 << 16, 0, 0],
+                split_flag: 0b1,
+                reserved: 0,
+                seq_index: 0,
+            },
+            CatNode {
+                position: [8 << 16, 0, 0],
+                direction: [1 << 16, 0, 0],
+                split_flag: 0b1,
+                reserved: 0,
+                seq_index: 0,
+            },
+        ];
+        let mut progress = StageProgress::new(&nodes, 0);
+        let mut start_car = CarState::at_rest();
+        start_car.position.x = Fixed16::from_raw(0x0003_0000);
+        let mut session =
+            GameplaySession::new_with_car(params(), InRaceScript::gameplay_harness(), start_car);
+        let mut ctl = forward();
+        ctl.raw_pedals.throttle_304 = -66;
+        for _ in 0..30 {
+            let _ = session.advance(&StationaryClock, frontend_menu(), ctl, &mut progress);
+            if session.state().id() == 8 {
+                break;
+            }
+        }
+        let ssr = session
+            .export_stage_replay_ssr_bytes(0)
+            .expect("recorded stage replay should serialize to .SSR");
+        assert_eq!(ssr.len(), 116_574);
+        let track = SchoolReplayTrack::from_replay_bytes(&ssr).expect("valid .SSR track");
+        assert_eq!(track.region_a_view().physics_position_q16()[0], 0x0003_0000);
+        assert!(!track.is_finished());
+    }
+
+    #[test]
+    fn two_player_split_screen_runs_car_vs_car_collision_442740() {
+        let nodes: Vec<CatNode> = (1..=6)
+            .map(|i| CatNode {
+                position: [(i * 40) << 16, 0, 0],
+                direction: [1 << 16, 0, 0],
+                split_flag: 0b1,
+                reserved: 0,
+                seq_index: 0,
+            })
+            .collect();
+        let mut progress = StageProgress::new(&nodes, 0);
+        let mut session = GameplaySession::new(params(), InRaceScript::gameplay_harness());
+        session.set_two_player_split_screen(Some(true));
+        // Place Car 0 at x=0 moving +X and Car 1 stationary at x=2.5m directly in front!
+        let mut p2 = CarState::at_rest();
+        p2.position.x = Fixed16::from_raw(0x0002_8000);
+        session.set_car_p2(p2);
+        session.set_p2_controls(Controls::default());
+
+        for _ in 0..25 {
+            let _ = session.advance(&StationaryClock, frontend_menu(), forward(), &mut progress);
+        }
+        let p2_after = session.car_p2().expect("Car 1 active in 2P split-screen");
+        assert!(
+            p2_after.position.x.raw() > 0x0002_8000,
+            "Car 0 colliding into Car 1 must push Car 1 forward via FUN_00442740 (got {})",
+            p2_after.position.x.raw()
+        );
     }
 }

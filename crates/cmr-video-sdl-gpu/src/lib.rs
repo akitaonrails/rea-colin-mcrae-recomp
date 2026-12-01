@@ -62,6 +62,7 @@ pub struct SdlGpuIndexedBackend {
 }
 
 impl SdlGpuIndexedBackend {
+    #[allow(clippy::const_is_empty)]
     pub fn new(config: SdlGpuConfig) -> Result<Self, SdlGpuError> {
         if env!("CMR_SDL_GPU_SPIRV_AVAILABLE") != "1"
             || VERTEX_SPIRV.is_empty()

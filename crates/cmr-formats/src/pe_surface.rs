@@ -355,9 +355,9 @@ mod tests {
     #[test]
     fn extracts_sixteen_capability_tables_in_address_order() {
         let parsed = extract_official_eu_surface_capabilities(&synthetic_pe()).unwrap();
-        for table in 0..SURFACE_CAPABILITY_COUNT {
-            for entry in 0..SURFACE_CAPABILITY_ENTRIES {
-                assert_eq!(parsed.values[table][entry], (table * 17 + entry) as u8);
+        for (table, row) in parsed.values.iter().enumerate() {
+            for (entry, &val) in row.iter().enumerate() {
+                assert_eq!(val, (table * 17 + entry) as u8);
             }
         }
         assert_eq!(parsed.values[15][119], 118);

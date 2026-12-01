@@ -1236,6 +1236,56 @@ pub fn school_exit_rsp_path_46de70(level: u8, task: u8) -> Option<String> {
     Some(format!("rallschl\\pans\\{subdir}\\exit.rsp"))
 }
 
+/// Serialize a single-frame `.SSR` / `.RSP` replay buffer (`116,574` bytes at 25 Hz,
+/// `FUN_0046de00`) from a `0x151ec`-byte Region-A initial-state seed block and a
+/// sequence of `(ReplayActuators, tick_count)` runs, splitting runs across the
+/// 6-bit repeat field (`1..=63` ticks per 4-byte `ReplayControlRecord`).
+#[must_use]
+pub fn serialize_single_frame_ssr_46de00(
+    car_idx: u8,
+    region_a: &[u8; REPLAY_INITIAL_STATE_BYTES],
+    runs: &[(ReplayActuators, u32)],
+) -> Vec<u8> {
+    let n_ticks = REPLAY_TICKS_25HZ;
+    let total_size = replay_object_size(n_ticks, 1);
+    let mut records = Vec::new();
+    for &(actuators, mut rem) in runs {
+        while rem > 0 && records.len() < n_ticks as usize {
+            let chunk = rem.min(63) as u8;
+            let mut prev = ReplayControlRecord::default();
+            prev.0[2] = chunk.wrapping_sub(1);
+            let rec = encode_replay_control(actuators, prev, true);
+            records.push(rec);
+            rem -= u32::from(chunk);
+        }
+    }
+    let end_cursor = (records.len().min(n_ticks as usize)) as u16;
+    let header = ReplayObjectHeader {
+        car_idx_1c: car_idx,
+        region_a_ptr_20: REPLAY_OBJECT_HEADER_BYTES as u32,
+        region_b_ptr_2c: (REPLAY_OBJECT_HEADER_BYTES + REPLAY_INITIAL_STATE_BYTES) as u32,
+        n_frames_30: 1,
+        n_ticks_32: n_ticks as i16,
+        recorded_frames_34: 1,
+        region_c_ptr_38: (REPLAY_OBJECT_HEADER_BYTES
+            + REPLAY_INITIAL_STATE_BYTES
+            + (n_ticks as usize) * REPLAY_TICK_RECORD_BYTES) as u32,
+        ..ReplayObjectHeader::default()
+    };
+    let mut out = vec![0u8; total_size];
+    out[..REPLAY_OBJECT_HEADER_BYTES].copy_from_slice(&header.to_bytes());
+    let ra_start = REPLAY_OBJECT_HEADER_BYTES;
+    let rb_start = ra_start + REPLAY_INITIAL_STATE_BYTES;
+    let rc_start = rb_start + (n_ticks as usize) * REPLAY_TICK_RECORD_BYTES;
+    out[ra_start..rb_start].copy_from_slice(region_a);
+    for (idx, rec) in records.iter().take(n_ticks as usize).enumerate() {
+        let off = rb_start + idx * REPLAY_TICK_RECORD_BYTES;
+        out[off..off + REPLAY_TICK_RECORD_BYTES].copy_from_slice(&rec.0);
+    }
+    out[rc_start..rc_start + 2].copy_from_slice(&end_cursor.to_le_bytes());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1770,5 +1820,74 @@ mod tests {
                 actual: encoded.len() - 1,
             })
         );
+    }
+
+    #[test]
+    fn single_frame_ssr_serialization_round_trips_through_file_view_and_stepper() {
+        let mut region_a = Box::new([0u8; REPLAY_INITIAL_STATE_BYTES]);
+        // Seed physics position +0xc8 = (10.0, 2.0, -5.0)
+        let phys_base = REPLAY_PHYSICS_OFFSET;
+        region_a[phys_base + 0xc8..phys_base + 0xcc].copy_from_slice(&0x000a_0000i32.to_le_bytes());
+        region_a[phys_base + 0xcc..phys_base + 0xd0].copy_from_slice(&0x0002_0000i32.to_le_bytes());
+        region_a[phys_base + 0xd0..phys_base + 0xd4]
+            .copy_from_slice(&(-0x0005_0000i32).to_le_bytes());
+
+        let act_a = ReplayActuators {
+            steer: 0x4c00,
+            steer_alternate: 0,
+            throttle: 0xfc00,
+            brake: 0,
+            handbrake: false,
+            flag_310: false,
+            gear: 1,
+            analog_steer: true,
+            analog_throttle: true,
+            analog_brake: false,
+        };
+        let act_b = ReplayActuators {
+            steer: 0,
+            steer_alternate: 1,
+            throttle: 0,
+            brake: 1,
+            handbrake: true,
+            flag_310: false,
+            gear: -1,
+            analog_steer: false,
+            analog_throttle: false,
+            analog_brake: false,
+        };
+        // 70 ticks of act_a (splits into 63 + 7) followed by 5 ticks of act_b = 75 ticks total.
+        let ssr = serialize_single_frame_ssr_46de00(2, &region_a, &[(act_a, 70), (act_b, 5)]);
+        assert_eq!(ssr.len(), 116_574);
+
+        let view = ReplayFileView::from_bytes(&ssr).expect("valid 116,574-byte .SSR");
+        assert_eq!(view.header().car_idx_1c, 2);
+        assert_eq!(view.recorded_frames(), 1);
+        assert_eq!(view.region_c_end_cursor(0), Some(3));
+        assert_eq!(
+            view.region_a(0).unwrap().physics_position_q16(),
+            [0x000a_0000, 0x0002_0000, -0x0005_0000]
+        );
+
+        let (records, mut stepper) = view.frame_playback(0).unwrap();
+        let mut count_a = 0usize;
+        let mut count_b = 0usize;
+        while let Some(decoded) = stepper.step_tick_46dc20(&records) {
+            if count_a < 70 {
+                assert_eq!(decoded.actuators.steer, 0x4c00);
+                assert_eq!(decoded.actuators.throttle, 0xfc00);
+                assert_eq!(decoded.actuators.gear, 1);
+                count_a += 1;
+            } else {
+                assert_eq!(decoded.actuators.steer_alternate, -66);
+                assert_eq!(decoded.actuators.brake, -66);
+                assert!(decoded.actuators.handbrake);
+                assert_eq!(decoded.actuators.gear, -1);
+                count_b += 1;
+            }
+        }
+        assert_eq!(count_a, 70);
+        assert_eq!(count_b, 5);
+        assert!(stepper.is_finished());
     }
 }
