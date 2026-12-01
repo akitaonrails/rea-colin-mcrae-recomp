@@ -151,7 +151,7 @@ pub fn verify_source(
 
     if let Some(path) = actual_paths
         .iter()
-        .find(|path| !expected_paths.contains(path.as_str()))
+        .find(|path| !expected_paths.contains(path.as_str()) && !is_ignorable_source_extra(path))
     {
         return Err(VerificationError::UnexpectedFile(path.clone()));
     }
@@ -348,6 +348,31 @@ pub(crate) fn sha256(bytes: &[u8]) -> String {
     encoded
 }
 
+/// Budget CD re-releases (such as Sold Out Software; issue #3) install Windows
+/// Help/Readme documentation inside `ini/<Language>/` (`ini/English/ReadMe.hlp`,
+/// `.cnt`, `.gid`, etc.), and file managers may leave `Thumbs.db` or `.DS_Store`.
+/// Because `collect_root_files` already rejects symlinks, special files,
+/// non-UTF-8 names, and case collisions, and `import_source` copies only
+/// `profile.files`, benign documentation and OS folder metadata not listed in
+/// `profile.files` can be safely ignored without weakening asset verification.
+fn is_ignorable_source_extra(relative_path: &str) -> bool {
+    let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
+    let lower = file_name.to_ascii_lowercase();
+    if matches!(lower.as_str(), "thumbs.db" | "desktop.ini" | ".ds_store") {
+        return true;
+    }
+    if lower.starts_with("readme") {
+        return true;
+    }
+    if let Some((_, ext)) = lower.rsplit_once('.') {
+        return matches!(
+            ext,
+            "hlp" | "cnt" | "gid" | "fts" | "chm" | "pdf" | "rtf" | "doc" | "htm" | "html" | "url"
+        );
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -432,6 +457,35 @@ mod tests {
         assert!(matches!(
             verify_source(&tree.0, &profile),
             Err(VerificationError::UnexpectedFile(path)) if path == "Game/extra.bin"
+        ));
+    }
+
+    #[test]
+    fn ignores_sold_out_help_files_and_os_folder_metadata() {
+        let tree = TestTree::new();
+        let mut profile = fixture(&tree);
+        profile.roots.push("ini".to_owned());
+        tree.write("ini/English/text.dat", b"txt");
+        profile.files.push(asset("ini/English/text.dat", b"txt"));
+        profile.files.sort_by(|a, b| a.path.cmp(&b.path));
+
+        // Sold Out Software budget release extras (issue #3) + OS folder metadata:
+        tree.write("ini/English/ReadMe.hlp", b"winhelp");
+        tree.write("ini/English/ReadMe.cnt", b"contents");
+        tree.write("ini/English/ReadMe.gid", b"index");
+        tree.write("ini/French/ReadMe.txt", b"lisez-moi");
+        tree.write("ini/Manual.pdf", b"%PDF-1.4");
+        tree.write("Game/Thumbs.db", b"thumbs");
+        tree.write("New_Fe/.DS_Store", b"dsstore");
+
+        let summary = verify_source(&tree.0, &profile).unwrap();
+        assert_eq!(summary.files, 3);
+
+        // Unknown game-data files in `ini/` are still rejected:
+        tree.write("ini/English/extra.dat", b"bad");
+        assert!(matches!(
+            verify_source(&tree.0, &profile),
+            Err(VerificationError::UnexpectedFile(path)) if path == "ini/English/extra.dat"
         ));
     }
 
