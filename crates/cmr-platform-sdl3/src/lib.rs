@@ -789,6 +789,9 @@ pub struct WindowedGameFrame {
     /// the record holds, when the caller has the record; otherwise the
     /// harness bytes stay.
     pub music_config: Option<[u8; 2]>,
+    /// Optional dual-motor force-feedback / rumble `(low_freq_q16, high_freq_q16)`
+    /// (`FUN_00433750`) dispatched to SDL3 gamepads and `SDL_Haptic` wheels/joysticks.
+    pub rumble_low_high_q16: Option<(u16, u16)>,
 }
 
 /// The documented harness music config byte for the windowed session's front-end
@@ -840,6 +843,7 @@ where
             speech_master: 100,
             codriver_calls: Vec::new(),
             music_config: None,
+            rumble_low_high_q16: None,
         },
     })
 }
@@ -909,6 +913,7 @@ where
             }
         }
     }
+    let mut haptic_bank = SdlHapticBank::open_all();
     // Drive focus/pause/restore/shutdown through the recovered host lifecycle
     // (B12), seeded focused at window creation, exactly as the interactive root
     // loop does.
@@ -1072,6 +1077,15 @@ where
             audio: game_mixer.as_ref(),
         };
         let frame = step(WindowedStepRequest::Tick(input));
+        if let Some((low, high)) = frame.rumble_low_high_q16
+            && (low > 0 || high > 0)
+        {
+            for handle in open_gamepads.values_mut() {
+                let _ = handle.set_rumble(low, high, 55);
+            }
+            let strength = (f32::from(low.max(high)) / 65_535.0).clamp(0.0, 1.0);
+            haptic_bank.play_rumble(strength, 55);
+        }
         pacing.set_interval(if frame.music_active {
             FRONTEND_SESSION_TICK_INTERVAL
         } else {
@@ -1148,6 +1162,65 @@ where
     }
 
     Ok(())
+}
+
+/// Portable SDL3 `SDL_Haptic` device bank for USB force-feedback steering wheels
+/// and joysticks (`FUN_00433750`), driving `SDL_InitHapticRumble` /
+/// `SDL_PlayHapticRumble` alongside `SDL_RumbleGamepad`.
+struct SdlHapticBank {
+    devices: Vec<*mut sdl3::sys::haptic::SDL_Haptic>,
+}
+
+impl SdlHapticBank {
+    fn open_all() -> Self {
+        let mut devices = Vec::new();
+        // SAFETY: SDL3 is already initialized on the main thread; `SDL_GetHaptics`
+        // returns an `SDL_malloc`-allocated array freed with `SDL_free`, and each
+        // non-null `SDL_Haptic` handle is closed in `Drop`.
+        unsafe {
+            let _ = sdl3::sys::init::SDL_InitSubSystem(sdl3::sys::init::SDL_INIT_HAPTIC);
+            let mut count: core::ffi::c_int = 0;
+            let ids = sdl3::sys::haptic::SDL_GetHaptics(&mut count);
+            if !ids.is_null() {
+                if count > 0 {
+                    let slice = core::slice::from_raw_parts(ids, count as usize);
+                    for &hid in slice {
+                        let dev = sdl3::sys::haptic::SDL_OpenHaptic(hid);
+                        if !dev.is_null() {
+                            if sdl3::sys::haptic::SDL_InitHapticRumble(dev) {
+                                devices.push(dev);
+                            } else {
+                                sdl3::sys::haptic::SDL_CloseHaptic(dev);
+                            }
+                        }
+                    }
+                }
+                sdl3::sys::stdinc::SDL_free(ids.cast());
+            }
+        }
+        Self { devices }
+    }
+
+    fn play_rumble(&mut self, strength: f32, length_ms: u32) {
+        for &dev in &self.devices {
+            // SAFETY: every handle in `self.devices` was opened with `SDL_OpenHaptic`
+            // and initialized with `SDL_InitHapticRumble`, and remains open until `Drop`.
+            unsafe {
+                let _ = sdl3::sys::haptic::SDL_PlayHapticRumble(dev, strength, length_ms);
+            }
+        }
+    }
+}
+
+impl Drop for SdlHapticBank {
+    fn drop(&mut self) {
+        for dev in self.devices.drain(..) {
+            // SAFETY: each handle was opened by `SDL_OpenHaptic` and owned uniquely here.
+            unsafe {
+                sdl3::sys::haptic::SDL_CloseHaptic(dev);
+            }
+        }
+    }
 }
 
 /// The co-driver speech channel (`FUN_00444160`'s allocation, 14 in the

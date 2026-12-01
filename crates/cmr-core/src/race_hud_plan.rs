@@ -23,6 +23,7 @@ pub const REFERENCE_EXTENT: DisplayExtent = DisplayExtent {
     height: 480,
 };
 pub const LEGACY_BITMAP_FLAGS: u8 = 0x08;
+pub const LEGACY_BITMAP_FLIP_X_FLAGS: u8 = 0x01;
 pub const LEGACY_TEXT_FLAGS: u8 = 0x11;
 
 const COMMON_GAUGE_COLOR: HudColor = HudColor::new(0xff, 0xff, 0xff, 0xc0);
@@ -96,6 +97,11 @@ pub enum RaceHudBitmap {
     WhitePixel,
     CountdownDigits,
     CountdownGo,
+    PacenoteArrows,
+    ClassicDialA640,
+    ClassicDialB640,
+    ClassicDialC640,
+    ClassicNeedle,
 }
 
 impl RaceHudBitmap {
@@ -114,6 +120,11 @@ impl RaceHudBitmap {
             Self::WhitePixel => "images/osdnew/High/common/white.bmp",
             Self::CountdownDigits => "images/cntdown2.bmp",
             Self::CountdownGo => "images/go!.bmp",
+            Self::PacenoteArrows => "images/osdnew/arrws.bmp",
+            Self::ClassicDialA640 => "images/osdnew/revs/classic/640x480a.bmp",
+            Self::ClassicDialB640 => "images/osdnew/revs/classic/640x480b.bmp",
+            Self::ClassicDialC640 => "images/osdnew/revs/classic/640x480c.bmp",
+            Self::ClassicNeedle => "images/osdnew/High/classic/needle.bmp",
         }
     }
 }
@@ -377,6 +388,191 @@ const REV_SEGMENTS: [RevSegment; 15] = [
     },
 ];
 
+/// `GAME DISPLAYS` option mode encoded in `config.image[0x10]` bits 3..4
+/// (`(byte >> 3) & 3`), checked by `FUN_0045f530` (`0x45f554`, `0x45f695`) and
+/// `FUN_00464930` (`0x464be2`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GameDisplayMode {
+    /// `0` (`0x00`): hides gauges, progress rail, and split/classification HUD.
+    Off = 0,
+    /// `1` (`0x08`): shows rev gauge, speed, gear, and timer; hides progress rail
+    /// and split/classification HUD.
+    Minimal = 1,
+    /// `2` (`0x10`, default): shows all HUD elements.
+    Full = 2,
+}
+
+impl GameDisplayMode {
+    /// Decode `GAME DISPLAYS` from `config.image[0x10]` (`0xd3ca80 + 0x08`).
+    #[must_use]
+    pub const fn from_config_byte(byte_0x10: u8) -> Self {
+        match (byte_0x10 >> 3) & 0x03 {
+            0 => Self::Off,
+            1 => Self::Minimal,
+            _ => Self::Full,
+        }
+    }
+
+    /// Whether the main rev/speed/gear/timer HUD is drawn (`0x45f554`).
+    #[must_use]
+    pub const fn shows_gauges(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Whether the stage progress rail and classification/split HUD are drawn
+    /// (`0x45f695`, `0x464be2`).
+    #[must_use]
+    pub const fn shows_progress_and_splits(self) -> bool {
+        matches!(self, Self::Full)
+    }
+}
+
+/// Plans the normal single-player race HUD honoring `GAME DISPLAYS`
+/// (`FUN_0045f530` at `0x45f554` and `0x45f695`).
+pub fn plan_race_hud_for_display_mode(
+    input: RaceHudPreparedInputs,
+    mode: GameDisplayMode,
+) -> Result<RaceHudPlan, RaceHudPlanError> {
+    if !mode.shows_gauges() {
+        if input.viewport.width == 0 || input.viewport.height == 0 {
+            return Err(RaceHudPlanError::EmptyViewport);
+        }
+        return Ok(RaceHudPlan {
+            commands: Vec::new(),
+            incomplete: Vec::new(),
+        });
+    }
+    let mut plan = plan_normal_single_player_race_hud(input)?;
+    if !mode.shows_progress_and_splits() {
+        plan.commands.retain(|cmd| {
+            !matches!(
+                cmd,
+                RaceHudCommand::Bitmap {
+                    bitmap: RaceHudBitmap::ProgressRedSpot
+                        | RaceHudBitmap::ProgressBarTop
+                        | RaceHudBitmap::VerticalBar,
+                    ..
+                }
+            )
+        });
+    }
+    Ok(plan)
+}
+
+/// `FUN_00464930` (`0x464ad2..0x464af4`): Classic/Group-B cars (selectors 3, 4,
+/// 5, 8) use the classic analog dial HUD (`FUN_00460c40`) instead of the normal
+/// digital rev strip (`FUN_0045f530`).
+#[must_use]
+pub const fn uses_classic_analog_dial(car_selector: u8) -> bool {
+    matches!(car_selector & 0x0f, 3 | 4 | 5 | 8)
+}
+
+/// Plans the classic analog dial single-player race HUD (`FUN_0045feb0` +
+/// `FUN_00460c40`) using `640x480a.bmp`, `640x480b.bmp`, and `640x480c.bmp`.
+/// The rotated tachometer needle (`needle.bmp`, `0x460f40..0x460f8e`) is drawn
+/// over the dial face by the video/app compositor.
+pub fn plan_classic_single_player_race_hud(
+    input: RaceHudPreparedInputs,
+    mode: GameDisplayMode,
+) -> Result<RaceHudPlan, RaceHudPlanError> {
+    if input.viewport.width == 0 || input.viewport.height == 0 {
+        return Err(RaceHudPlanError::EmptyViewport);
+    }
+    if !mode.shows_gauges() {
+        return Ok(RaceHudPlan {
+            commands: Vec::new(),
+            incomplete: Vec::new(),
+        });
+    }
+    let mut commands = Vec::with_capacity(12);
+    // `FUN_0045feb0` (640x480 branch `0x46010c..0x4602aa`) & `FUN_00460c40` (`0x460e60..0x460f3b`):
+    // 1. Center dial cap (`640x480c.bmp`)
+    push_bitmap(
+        &mut commands,
+        input.viewport,
+        RaceHudBitmap::ClassicDialC640,
+        HudRect::new(0x24, 0xa4, 0x34, 0x2f),
+        HudRect::new(0x242, 0x136, 0x34, 0x2f),
+    );
+    // 2. Bottom speedometer strip (`640x480a.bmp`)
+    push_bitmap(
+        &mut commands,
+        input.viewport,
+        RaceHudBitmap::ClassicDialA640,
+        HudRect::new(1, 1, 256, 64),
+        HudRect::new(0x176, 0x19c, 256, 64),
+    );
+    // 3. Right vertical rim (`640x480b.bmp`)
+    push_bitmap(
+        &mut commands,
+        input.viewport,
+        RaceHudBitmap::ClassicDialB640,
+        HudRect::new(2, 5, 5, 0xd4),
+        HudRect::new(0x275, 0xfc, 5, 0xd4),
+    );
+    // 4. Analog tachometer body (`640x480c.bmp`)
+    push_bitmap(
+        &mut commands,
+        input.viewport,
+        RaceHudBitmap::ClassicDialC640,
+        HudRect::new(3, 1, 0x68, 0x94),
+        HudRect::new(0x20d, 0x108, 0x68, 0x94),
+    );
+    // 5. Progress rail marker when `GAME DISPLAYS == FULL` (`0x460fa0..0x4610b9`).
+    if mode.shows_progress_and_splits() {
+        let marker_y =
+            0x103 - ((i64::from(input.progress_q16.clamp(0, 0x1_0000)) * 0xf3) >> 16) as i32;
+        push_bitmap(
+            &mut commands,
+            input.viewport,
+            RaceHudBitmap::ProgressRedSpot,
+            HudRect::new(0, 0, 16, 16),
+            HudRect::new(0x26a, marker_y, 16, 16),
+        );
+    }
+    // 6. Gear readout (`0x4610b9..0x461143`, Q16 `(0xdbe7, 0xbba5)`).
+    let gear_text = match input.gear {
+        0 => "R".to_owned(),
+        7 => "N".to_owned(),
+        g => format!("{g}"),
+    };
+    commands.push(RaceHudCommand::Text {
+        font: RaceHudFont::Numbers640,
+        text: gear_text,
+        position: HudTextPosition::Q16(HudPoint::new(0xdbe7, 0xbba5)),
+        color: COMMON_GAUGE_COLOR,
+        flags: LEGACY_TEXT_FLAGS,
+    });
+    // 7. Speed readout on the classic bottom strip.
+    commands.push(RaceHudCommand::Text {
+        font: RaceHudFont::Numbers640,
+        text: format!("{}", input.speed),
+        position: HudTextPosition::Q16(HudPoint::new(0xda9f, 0xd8d4)),
+        color: COMMON_GAUGE_COLOR,
+        flags: LEGACY_TEXT_FLAGS,
+    });
+    // 8. Stage timer readout (`timenum.fon` bottom-left).
+    let total_cs = input.elapsed_centiseconds;
+    let minutes = (total_cs / 6000) % 100;
+    let seconds = (total_cs / 100) % 60;
+    let hundredths = total_cs % 100;
+    let mut timer = String::with_capacity(8);
+    let _ = write!(timer, "{minutes:02}:{seconds:02}.{hundredths:02}");
+    let timer_x = (28 * i32::from(input.viewport.width)) / i32::from(REFERENCE_EXTENT.width);
+    let timer_y = (434 * i32::from(input.viewport.height)) / i32::from(REFERENCE_EXTENT.height);
+    commands.push(RaceHudCommand::Text {
+        font: RaceHudFont::TimeNumbers640,
+        text: timer,
+        position: HudTextPosition::Pixels(HudPoint::new(timer_x, timer_y)),
+        color: TIMER_COLOR,
+        flags: 0x10,
+    });
+    Ok(RaceHudPlan {
+        commands,
+        incomplete: Vec::new(),
+    })
+}
+
 /// Plans the exact recovered subset in native source order.
 pub fn plan_normal_single_player_race_hud(
     input: RaceHudPreparedInputs,
@@ -638,6 +834,55 @@ pub fn plan_race_countdown_overlay(
             })
         }
     }
+}
+
+/// Plans the in-race pacenote corner arrow icons (`FUN_004625d0` + `FUN_00461d80`)
+/// from `images/osdnew/arrws.bmp`.
+///
+/// Coordinates are scaled from 640x480 HUD space to `viewport` (`0x461df7..0x461e8b`),
+/// tinted `(255, 255, 255, 0xaa)`, with `flags = 0x08` for right arrows and
+/// `flags = 0x01` (horizontal flip) for left arrows.
+#[must_use]
+pub fn plan_pacenote_arrow_hud(
+    viewport: DisplayExtent,
+    sprites: &[crate::pacenote_schedule::PacenoteArrowSprite],
+) -> Vec<RaceHudCommand> {
+    if viewport.width == 0 || viewport.height == 0 || sprites.is_empty() {
+        return Vec::new();
+    }
+    let vw = i32::from(viewport.width);
+    let vh = i32::from(viewport.height);
+    let mut commands = Vec::with_capacity(sprites.len());
+    for sprite in sprites {
+        let (sx, sy, sw, sh) = sprite.source;
+        let dst_x = (i32::from(sprite.dst_x) * vw) / i32::from(REFERENCE_EXTENT.width);
+        let dst_y = (i32::from(sprite.dst_y) * vh) / i32::from(REFERENCE_EXTENT.height);
+        let dst_w = (i32::from(sw) * vw) / i32::from(REFERENCE_EXTENT.width);
+        let dst_h = (i32::from(sh) * vh) / i32::from(REFERENCE_EXTENT.height);
+        if dst_w <= 0 || dst_h <= 0 {
+            continue;
+        }
+        commands.push(RaceHudCommand::TintedBitmap {
+            bitmap: RaceHudBitmap::PacenoteArrows,
+            source: HudRect::new(i32::from(sx), i32::from(sy), i32::from(sw), i32::from(sh)),
+            destination: HudRect::new(dst_x, dst_y, dst_w, dst_h),
+            color: HudColor::new(
+                0xff,
+                0xff,
+                0xff,
+                crate::pacenote_schedule::PACENOTE_ARROW_ALPHA,
+            ),
+            legacy: LegacyBitmapArguments {
+                mode: 2,
+                flags: if sprite.flip_x {
+                    LEGACY_BITMAP_FLIP_X_FLAGS
+                } else {
+                    LEGACY_BITMAP_FLAGS
+                },
+            },
+        });
+    }
+    commands
 }
 
 /// Plans the in-race checkpoint HUD elements (`FUN_00464930`, `FUN_00463080`,
@@ -1215,6 +1460,95 @@ mod tests {
                 flags: 0x12,
                 ..
             } if text == "-00:00.50"
+        )));
+    }
+
+    #[test]
+    fn game_display_mode_filters_gauges_and_progress_rail_like_45f530() {
+        assert_eq!(
+            GameDisplayMode::from_config_byte(0x00),
+            GameDisplayMode::Off
+        );
+        assert_eq!(
+            GameDisplayMode::from_config_byte(0x08),
+            GameDisplayMode::Minimal
+        );
+        assert_eq!(
+            GameDisplayMode::from_config_byte(0x10),
+            GameDisplayMode::Full
+        );
+        assert_eq!(
+            GameDisplayMode::from_config_byte(0x14),
+            GameDisplayMode::Full
+        );
+
+        let input = RaceHudPreparedInputs {
+            viewport: REFERENCE_EXTENT,
+            gauge_inset: CommonGaugeInset::ConfigLowThreeBitsZero,
+            rev_q16: 0x8000,
+            speed: 88,
+            gear: 3,
+            progress_q16: 0x8000,
+            elapsed_centiseconds: 1234,
+        };
+        let off = plan_race_hud_for_display_mode(input, GameDisplayMode::Off).unwrap();
+        assert!(off.commands().is_empty());
+
+        let minimal = plan_race_hud_for_display_mode(input, GameDisplayMode::Minimal).unwrap();
+        assert!(!minimal.commands().is_empty());
+        assert!(!minimal.commands().iter().any(|cmd| matches!(
+            cmd,
+            RaceHudCommand::Bitmap {
+                bitmap: RaceHudBitmap::ProgressRedSpot,
+                ..
+            }
+        )));
+
+        let full = plan_race_hud_for_display_mode(input, GameDisplayMode::Full).unwrap();
+        assert!(full.commands().iter().any(|cmd| matches!(
+            cmd,
+            RaceHudCommand::Bitmap {
+                bitmap: RaceHudBitmap::ProgressRedSpot,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn classic_analog_dial_selects_classic_cars_and_plans_dial_pieces() {
+        for sel in 0..14u8 {
+            let expected = matches!(sel, 3 | 4 | 5 | 8);
+            assert_eq!(uses_classic_analog_dial(sel), expected);
+        }
+        let input = RaceHudPreparedInputs {
+            viewport: REFERENCE_EXTENT,
+            gauge_inset: CommonGaugeInset::ConfigLowThreeBitsZero,
+            rev_q16: 0x8000,
+            speed: 92,
+            gear: 4,
+            progress_q16: 0x4000,
+            elapsed_centiseconds: 4567,
+        };
+        assert!(
+            plan_classic_single_player_race_hud(input, GameDisplayMode::Off)
+                .unwrap()
+                .commands()
+                .is_empty()
+        );
+        let full = plan_classic_single_player_race_hud(input, GameDisplayMode::Full).unwrap();
+        assert!(full.commands().iter().any(|c| matches!(
+            c,
+            RaceHudCommand::Bitmap {
+                bitmap: RaceHudBitmap::ClassicDialA640,
+                ..
+            }
+        )));
+        assert!(full.commands().iter().any(|c| matches!(
+            c,
+            RaceHudCommand::Bitmap {
+                bitmap: RaceHudBitmap::ClassicDialC640,
+                ..
+            }
         )));
     }
 }

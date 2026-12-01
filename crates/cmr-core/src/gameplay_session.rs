@@ -300,6 +300,157 @@ pub struct GameplaySession<'a> {
     /// The game's `rand()` (`DAT_0050b690`) as the session draws on it; the
     /// host copies its generator in before an advance and back after.
     rng: crate::game_rng::GameLcg,
+    /// Live State-5 RLE input recorder (`FUN_0046d8f0`) and State-8 post-stage
+    /// replay playback driver (`FUN_0046dd50` / `FUN_0046c7d0` / `FUN_00438100`).
+    stage_replay: StageReplayRecorder,
+    /// On-screen pacenote corner arrows (`FUN_004442b0`, `FUN_00444320`,
+    /// `FUN_004619e0`, `FUN_004625d0`, `0x462e41..0x462e6c`).
+    pacenote_arrows: crate::pacenote_schedule::PacenoteArrowHud,
+    /// Last observed waypoint cursor for the 12-waypoint arrow TTL countdown.
+    pacenote_arrow_cursor: usize,
+    /// Live Time-Trial ghost snapshot recorder (`FUN_0046c7d0`, every 4th tick).
+    ghost_recorder: crate::replay::SnapshotCarLane,
+    /// Active Time-Trial ghost loaded for the current stage (`FUN_0046ca70`).
+    active_ghost: Option<crate::replay::TimeTrialGhostRecording>,
+    /// 25 Hz race-tick counter since `"GO!"` for ghost recording & playback.
+    ghost_tick: u32,
+}
+
+/// Live per-tick RLE input recorder (`FUN_0046d8f0`), periodic mid-stage seek
+/// keyframe ring (`FUN_0046c7d0` / `FUN_0046ca70`), and State-8 post-stage
+/// replay playback controller (`FUN_0046dd50` / `FUN_00438100`).
+#[derive(Clone, Default)]
+struct StageReplayRecorder {
+    start_race: Option<RaceState>,
+    /// Periodic mid-stage `(tick_index, RaceState)` seek keyframes captured
+    /// every [`Self::KEYFRAME_INTERVAL`] ticks (`FUN_0046c7d0`).
+    keyframes: Vec<(usize, RaceState)>,
+    runs: Vec<(Controls, u32)>,
+    total_ticks: usize,
+    playing: bool,
+    paused: bool,
+    play_tick: usize,
+    play_run: usize,
+    play_remaining: u32,
+    camera_snap_pending: bool,
+}
+
+impl StageReplayRecorder {
+    /// Maximum recorded ticks (~20 minutes at 25 Hz) to bound replay memory.
+    const MAX_TICKS: usize = 30_000;
+    /// Capture one seek keyframe every 50 ticks (2.0 s at 25 Hz, `FUN_0046c7d0`).
+    const KEYFRAME_INTERVAL: usize = 50;
+    /// Maximum stored seek keyframes.
+    const MAX_KEYFRAMES: usize = 256;
+
+    fn clear(&mut self) {
+        self.start_race = None;
+        self.keyframes.clear();
+        self.runs.clear();
+        self.total_ticks = 0;
+        self.playing = false;
+        self.paused = false;
+        self.play_tick = 0;
+        self.play_run = 0;
+        self.play_remaining = 0;
+        self.camera_snap_pending = false;
+    }
+
+    fn record_tick(&mut self, race_before: &RaceState, controls: Controls) {
+        if self.total_ticks >= Self::MAX_TICKS {
+            return;
+        }
+        if self.start_race.is_none() {
+            self.start_race = Some(race_before.clone());
+        }
+        if self.total_ticks % Self::KEYFRAME_INTERVAL == 0
+            && self.keyframes.len() < Self::MAX_KEYFRAMES
+        {
+            self.keyframes.push((self.total_ticks, race_before.clone()));
+        }
+        if let Some(last) = self.runs.last_mut()
+            && last.0 == controls
+            && last.1 < u32::MAX
+        {
+            last.1 += 1;
+        } else {
+            self.runs.push((controls, 1));
+        }
+        self.total_ticks += 1;
+    }
+
+    /// Position the RLE playback cursor at `target_tick` and return the nearest
+    /// preceding keyframe `(race_state, controls_to_replay)` (`FUN_0046ca70`).
+    fn prepare_seek(&mut self, target_tick: usize) -> Option<(RaceState, Vec<Controls>)> {
+        if self.runs.is_empty() || self.total_ticks == 0 {
+            return None;
+        }
+        let target = target_tick.min(self.total_ticks.saturating_sub(1));
+        let (kf_tick, kf_race) = self
+            .keyframes
+            .iter()
+            .rev()
+            .find(|(t, _)| *t <= target)
+            .cloned()
+            .or_else(|| self.start_race.clone().map(|r| (0, r)))?;
+
+        // Collect controls from `kf_tick..target` and position cursor at `target`.
+        let mut replay_slice = Vec::with_capacity(target.saturating_sub(kf_tick));
+        let mut tick = 0usize;
+        let mut cursor_run = 0usize;
+        let mut cursor_rem = 0u32;
+        for (run_idx, &(ctl, count)) in self.runs.iter().enumerate() {
+            let run_end = tick + count as usize;
+            if run_end > kf_tick && tick < target {
+                let start = kf_tick.max(tick);
+                let end = target.min(run_end);
+                for _ in start..end {
+                    replay_slice.push(ctl);
+                }
+            }
+            if target >= tick && target < run_end {
+                cursor_run = run_idx;
+                cursor_rem = (run_end - target) as u32;
+                break;
+            }
+            tick = run_end;
+        }
+        self.playing = true;
+        self.play_tick = target;
+        self.play_run = cursor_run;
+        self.play_remaining = cursor_rem;
+        self.camera_snap_pending = true;
+        Some((kf_race, replay_slice))
+    }
+
+    /// Returns `(controls, reset_to_start)` for the next State-8 replay tick.
+    fn next_playback_controls(&mut self) -> Option<(Controls, bool)> {
+        if self.runs.is_empty() || self.start_race.is_none() || self.paused {
+            return None;
+        }
+        if !self.playing {
+            self.playing = true;
+            self.play_tick = 1;
+            self.play_run = 0;
+            self.play_remaining = self.runs[0].1.saturating_sub(1);
+            self.camera_snap_pending = true;
+            return Some((self.runs[0].0, true));
+        }
+        if self.play_remaining == 0 {
+            self.play_run += 1;
+            if self.play_run >= self.runs.len() {
+                self.play_tick = 1;
+                self.play_run = 0;
+                self.play_remaining = self.runs[0].1.saturating_sub(1);
+                self.camera_snap_pending = true;
+                return Some((self.runs[0].0, true));
+            }
+            self.play_remaining = self.runs[self.play_run].1;
+        }
+        self.play_remaining = self.play_remaining.saturating_sub(1);
+        self.play_tick = (self.play_tick + 1).min(self.total_ticks);
+        Some((self.runs[self.play_run].0, false))
+    }
 }
 
 /// A loaded `.rsp` / `.ssr` replay track (`DAT_005ef444` intro or `DAT_005ef440` exit).
@@ -934,7 +1085,187 @@ impl<'a> GameplaySession<'a> {
             pending_start_camera_event: None,
             pending_countdown_cues: Vec::new(),
             rng: crate::game_rng::GameLcg::new(1),
+            stage_replay: StageReplayRecorder::default(),
+            pacenote_arrows: crate::pacenote_schedule::PacenoteArrowHud::new(),
+            pacenote_arrow_cursor: 0,
+            ghost_recorder: crate::replay::SnapshotCarLane::new(),
+            active_ghost: None,
+            ghost_tick: 0,
         }
+    }
+
+    /// Install (or clear) the Time-Trial ghost recording played back during
+    /// State 5 (`FUN_0046c910` / `FUN_0046ca70`).
+    pub fn set_time_trial_ghost(&mut self, ghost: Option<crate::replay::TimeTrialGhostRecording>) {
+        self.active_ghost = ghost;
+    }
+
+    /// Evaluated 4x4 Q16.16 world transform of the active Time-Trial ghost car
+    /// at the current race tick (`FUN_0046ca70`), if racing in State 5.
+    #[must_use]
+    pub fn ghost_pose_at_current_tick(&self) -> Option<[i32; 16]> {
+        if self.session.current().id() != 5 || self.start_phase_57b0ac < 5 {
+            return None;
+        }
+        self.active_ghost.as_ref()?.pose_at_tick(self.ghost_tick)
+    }
+
+    /// Build a new best Time-Trial ghost recording from the just-completed
+    /// stage run if it beats the currently loaded ghost (or if none exists).
+    #[must_use]
+    pub fn build_new_best_ghost(
+        &self,
+        finish_centiseconds: u32,
+        car_selector: u8,
+    ) -> Option<crate::replay::TimeTrialGhostRecording> {
+        if finish_centiseconds == 0 || self.ghost_recorder.keyframes().len() < 2 {
+            return None;
+        }
+        if let Some(existing) = self.active_ghost.as_ref() {
+            if finish_centiseconds >= existing.best_time_centiseconds {
+                return None;
+            }
+        }
+        Some(crate::replay::TimeTrialGhostRecording {
+            best_time_centiseconds: finish_centiseconds,
+            car_selector,
+            lane: self.ghost_recorder.clone(),
+        })
+    }
+
+    fn record_ghost_tick(&mut self) {
+        if self.start_phase_57b0ac >= 5 {
+            let car = self.race.car();
+            let [forward, up, left] = car.motion.basis;
+            let tf = [
+                left.x.raw().wrapping_neg(),
+                left.y.raw().wrapping_neg(),
+                left.z.raw().wrapping_neg(),
+                0,
+                up.x.raw(),
+                up.y.raw(),
+                up.z.raw(),
+                0,
+                forward.x.raw(),
+                forward.y.raw(),
+                forward.z.raw(),
+                0,
+                car.position.x.raw(),
+                car.position.y.raw(),
+                car.position.z.raw(),
+                Fixed16::ONE.raw(),
+            ];
+            self.ghost_recorder
+                .capture_tick_46c7d0(self.ghost_tick, &tf);
+            self.ghost_tick = self.ghost_tick.saturating_add(1);
+        }
+    }
+
+    fn reset_ghost_recorder(&mut self) {
+        self.ghost_recorder.clear();
+        self.ghost_tick = 0;
+    }
+
+    /// Currently visible on-screen pacenote corner arrow sprites in 640x480 HUD
+    /// space (`FUN_004625d0`). Callers gate display on the `ARROWS` option bit
+    /// (`config.image[0x10] & 0x04`, `0x464b71`).
+    #[must_use]
+    pub fn pacenote_arrow_sprites(&self) -> Vec<crate::pacenote_schedule::PacenoteArrowSprite> {
+        if self.session.current().id() != 5 {
+            return Vec::new();
+        }
+        self.pacenote_arrows.current_sprites()
+    }
+
+    fn reset_pacenote_arrows(&mut self, cursor: usize) {
+        self.pacenote_arrows.reset();
+        self.pacenote_arrow_cursor = cursor;
+    }
+
+    fn update_pacenote_arrows(&mut self, progress: &StageProgress) {
+        let mirrored = false;
+        for event in &self.last_trigger_events {
+            if let TriggerEvent::CodriverCall { payload, .. } = *event {
+                let word = payload as u32;
+                let into_link = self.pacenote_arrows.depth() > 0
+                    && (word & crate::pacenote_schedule::INTO_LINK_TRIGGER_MASK != 0);
+                self.pacenote_arrows.submit_word(word, mirrored, into_link);
+            }
+        }
+        let cursor = progress.cursor();
+        if cursor > self.pacenote_arrow_cursor {
+            let delta = (cursor - self.pacenote_arrow_cursor).min(u32::MAX as usize) as u32;
+            self.pacenote_arrows.on_waypoint_advanced(delta);
+        }
+        self.pacenote_arrow_cursor = cursor;
+        self.pacenote_arrows.step_animation();
+    }
+
+    /// Whether State-8 post-stage replay playback (`FUN_00438100` /
+    /// `FUN_0046dd50`) is actively driving the car this frame.
+    #[must_use]
+    pub fn is_stage_replay_playing(&self) -> bool {
+        self.stage_replay.playing && self.session.current().id() == 8
+    }
+
+    /// Number of 25 Hz driving ticks recorded for the current stage replay
+    /// (`FUN_0046d8f0`).
+    #[must_use]
+    pub fn stage_replay_recorded_ticks(&self) -> usize {
+        self.stage_replay.total_ticks
+    }
+
+    /// Consume the one-shot camera snap emitted when State-8 post-stage replay
+    /// starts or wraps back to the beginning of the recorded run.
+    pub fn take_replay_camera_snap(&mut self) -> bool {
+        std::mem::take(&mut self.stage_replay.camera_snap_pending)
+    }
+
+    /// Number of mid-stage seek keyframes captured during State-5 driving
+    /// (`FUN_0046c7d0`).
+    #[must_use]
+    pub fn stage_replay_keyframe_count(&self) -> usize {
+        self.stage_replay.keyframes.len()
+    }
+
+    /// Current playback tick index (`0..=total_ticks`) during State-8 replay.
+    #[must_use]
+    pub fn stage_replay_tick(&self) -> usize {
+        self.stage_replay.play_tick
+    }
+
+    /// Pause or resume State-8 post-stage replay playback.
+    pub fn set_stage_replay_paused(&mut self, paused: bool) {
+        self.stage_replay.paused = paused;
+    }
+
+    /// Whether State-8 post-stage replay playback is paused.
+    #[must_use]
+    pub fn is_stage_replay_paused(&self) -> bool {
+        self.stage_replay.paused
+    }
+
+    /// Seek State-8 replay to `target_tick` by restoring the nearest preceding
+    /// `FUN_0046c7d0` keyframe (`FUN_0046ca70`) and fast-replaying the remainder
+    /// ticks (`< KEYFRAME_INTERVAL`).
+    pub fn seek_stage_replay(&mut self, target_tick: usize) -> Result<bool, WheelPostprocessError> {
+        if self.session.current().id() != 8 {
+            return Ok(false);
+        }
+        let Some((kf_race, replay_slice)) = self.stage_replay.prepare_seek(target_tick) else {
+            return Ok(false);
+        };
+        self.race = kf_race;
+        for ctl in replay_slice {
+            if self.wheel.is_some() {
+                let _ = self.four_wheel_drive(&ctl)?;
+                self.race
+                    .animate_wheel_spin(&ctl, self.wheel.as_ref().expect("a four-wheel session"));
+            } else {
+                let _ = self.race.step(&ctl, &self.params);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether this session steps the complete four-wheel producer, whose car
@@ -1413,6 +1744,9 @@ impl<'a> GameplaySession<'a> {
         self.last_trigger_events.clear();
         self.car_760 = false;
         self.stage_dirty = false;
+        self.stage_replay.clear();
+        self.reset_ghost_recorder();
+        self.reset_pacenote_arrows(progress.cursor());
         self.reset_start_sequence();
     }
 
@@ -1445,10 +1779,15 @@ impl<'a> GameplaySession<'a> {
             self.school_pre_drive(&mut controls);
         }
         let pause = std::mem::take(&mut self.pause_flow);
+        if pause.restart {
+            self.stage_replay.clear();
+            self.reset_ghost_recorder();
+            self.reset_pacenote_arrows(progress.cursor());
+        }
         let mut driving_sample = if self.session.current().id() == 5 && !pause.enter_pause {
             self.start_sequence_pre_drive(&mut controls);
-            Some(if self.wheel.is_some() {
-                let race_before = self.race.clone();
+            let race_before = self.race.clone();
+            let sample = if self.wheel.is_some() {
                 let mut sample = self.four_wheel_drive(&controls)?;
                 if let Err(error) = self.four_wheel_tail(&controls, progress, &mut sample) {
                     self.race = race_before;
@@ -1460,7 +1799,10 @@ impl<'a> GameplaySession<'a> {
                     crate::stage_moj_motion::step_moj_slot_45c1b0(slot);
                 }
                 self.race.step(&controls, &self.params)
-            })
+            };
+            self.stage_replay.record_tick(&race_before, controls);
+            self.record_ghost_tick();
+            Some(sample)
         } else {
             None
         };
@@ -1468,8 +1810,13 @@ impl<'a> GameplaySession<'a> {
             self.start_sequence_after_drive(sample);
             self.wet_tick(&controls);
             self.school_after_drive(&controls, progress);
+            self.update_pacenote_arrows(progress);
         } else if !pause.enter_pause {
-            self.step_active_school_replay(progress)?;
+            if self.session.current().id() == 8 {
+                self.step_active_stage_replay(progress)?;
+            } else {
+                self.step_active_school_replay(progress)?;
+            }
         }
         let script = self.script;
         let results = &mut self.results;
@@ -1542,6 +1889,11 @@ impl<'a> GameplaySession<'a> {
             self.school_pre_drive(&mut controls);
         }
         let pause = std::mem::take(&mut self.pause_flow);
+        if pause.restart {
+            self.stage_replay.clear();
+            self.reset_ghost_recorder();
+            self.reset_pacenote_arrows(progress.cursor());
+        }
         let mut driving_sample = if self.session.current().id() == 5 && !pause.enter_pause {
             self.start_sequence_pre_drive(&mut controls);
             let race_before = self.race.clone();
@@ -1637,6 +1989,8 @@ impl<'a> GameplaySession<'a> {
                     crate::stage_moj_motion::step_moj_slot_45c1b0(slot);
                 }
             }
+            self.stage_replay.record_tick(&race_before, controls);
+            self.record_ghost_tick();
             Some(sample)
         } else {
             None
@@ -1645,9 +1999,18 @@ impl<'a> GameplaySession<'a> {
             self.start_sequence_after_drive(sample);
             self.wet_tick(&controls);
             self.school_after_drive(&controls, progress);
+            self.update_pacenote_arrows(progress);
         } else if !pause.enter_pause {
-            self.step_active_school_replay(progress)
-                .map_err(StaticGameplayAdvanceError::Wheel)?;
+            if self.session.current().id() == 8 {
+                self.step_active_stage_replay_with_static_collision(
+                    progress,
+                    parsed,
+                    damage_owner,
+                )?;
+            } else {
+                self.step_active_school_replay(progress)
+                    .map_err(StaticGameplayAdvanceError::Wheel)?;
+            }
         }
         let script = self.script;
         let results = &mut self.results;
@@ -2165,6 +2528,142 @@ impl<'a> GameplaySession<'a> {
             self.race.step(&controls, &self.params);
         }
         self.sim_ticks += 1;
+        Ok(())
+    }
+
+    /// Restore the recorded stage-start world snapshot before starting or
+    /// looping State-8 post-stage replay playback (`FUN_0046d460` /
+    /// `FUN_00438100`).
+    fn restore_stage_replay_start(&mut self) {
+        if let Some(start_race) = self.stage_replay.start_race.clone() {
+            self.race = start_race;
+        }
+        if let Some(triggers) = self.stage_triggers.as_mut() {
+            triggers.runtime.clone_from(&triggers.initial);
+        }
+        if let Some(initial) = self.moving_objects_initial.as_ref() {
+            self.moving_objects = Some(initial.clone());
+        }
+        self.moj_slots.clone_from(&self.moj_slots_initial);
+        self.object_hit_cache.clear();
+        self.last_reset = ResetOutcome::default();
+        self.last_trigger_events.clear();
+    }
+
+    /// Advance one 25 Hz tick of State-8 post-stage replay playback
+    /// (`FUN_00438100` -> `FUN_0043afd0` -> `FUN_0046dd50` -> `FUN_0046dc20`).
+    fn step_active_stage_replay(
+        &mut self,
+        progress: &StageProgress,
+    ) -> Result<(), WheelPostprocessError> {
+        let Some((controls, reset_to_start)) = self.stage_replay.next_playback_controls() else {
+            return Ok(());
+        };
+        if reset_to_start {
+            self.restore_stage_replay_start();
+        }
+        let mut scratch_progress = StageProgress::new(progress.nodes(), 0);
+        if self.wheel.is_some() {
+            let race_before = self.race.clone();
+            let mut sample = self.four_wheel_drive(&controls)?;
+            if let Err(error) = self.four_wheel_tail(&controls, &mut scratch_progress, &mut sample)
+            {
+                self.race = race_before;
+                return Err(error);
+            }
+        } else {
+            for slot in &mut self.moj_slots {
+                crate::stage_moj_motion::step_moj_slot_45c1b0(slot);
+            }
+            self.race.step(&controls, &self.params);
+        }
+        Ok(())
+    }
+
+    /// Advance one 25 Hz tick of State-8 post-stage replay playback with static
+    /// and dynamic `.obj` scene collisions (`FUN_00438100` -> `FUN_0043afd0` ->
+    /// `FUN_0046dd50`). Leaves finished `progress` and saved car damage intact.
+    fn step_active_stage_replay_with_static_collision<D: StaticDamageOwner>(
+        &mut self,
+        progress: &StageProgress,
+        parsed: &ParsedStaticCollisionScene,
+        damage_owner: &mut D,
+    ) -> Result<(), StaticGameplayAdvanceError<D::Error>> {
+        let Some((controls, reset_to_start)) = self.stage_replay.next_playback_controls() else {
+            return Ok(());
+        };
+        if reset_to_start {
+            self.restore_stage_replay_start();
+        }
+        let race_before = self.race.clone();
+        let previous_center_xz = PreviousCarXz::capture(race_before.car().position);
+        let four_wheel = self.wheel.is_some();
+        let mut sample = if four_wheel {
+            self.four_wheel_drive(&controls)
+                .map_err(StaticGameplayAdvanceError::Wheel)?
+        } else {
+            self.race.step(&controls, &self.params)
+        };
+        if let Some(objects) = self.moving_objects.as_mut() {
+            objects.rebucket(&parsed.grid);
+        }
+        let mut owner = CrashDamageOwner {
+            inner: damage_owner,
+            school: false,
+            damage: None,
+            impacts: Vec::new(),
+        };
+        if let Err(error) =
+            self.race
+                .resolve_static_collision_after_step(previous_center_xz, parsed, &mut owner)
+        {
+            self.race = race_before;
+            return Err(StaticGameplayAdvanceError::Collision(error));
+        }
+        if let Some(mut objects) = self.moving_objects.take() {
+            let mass_48 = self
+                .wheel
+                .as_ref()
+                .map_or(Fixed16::from_raw(1200 << 16), |w| {
+                    w.angular.momentum.moment_scale
+                });
+            let double_rate = self.fade.flag_551af0;
+            let mut hit_cache = std::mem::take(&mut self.object_hit_cache);
+            let mut obj_owner = CrashDamageOwner {
+                inner: damage_owner,
+                school: false,
+                damage: None,
+                impacts: Vec::new(),
+            };
+            let obj_result = self.race.resolve_moving_object_collision_after_step(
+                previous_center_xz,
+                parsed,
+                &mut objects,
+                &mut hit_cache,
+                double_rate,
+                mass_48,
+                &mut obj_owner,
+            );
+            self.moving_objects = Some(objects);
+            self.object_hit_cache = hit_cache;
+            if let Err(error) = obj_result {
+                self.race = race_before;
+                return Err(StaticGameplayAdvanceError::Collision(error));
+            }
+        }
+        sample.car = self.race.car();
+        let mut scratch_progress = StageProgress::new(progress.nodes(), 0);
+        if four_wheel {
+            if let Err(error) = self.four_wheel_tail(&controls, &mut scratch_progress, &mut sample)
+            {
+                self.race = race_before;
+                return Err(StaticGameplayAdvanceError::Wheel(error));
+            }
+        } else {
+            for slot in &mut self.moj_slots {
+                crate::stage_moj_motion::step_moj_slot_45c1b0(slot);
+            }
+        }
         Ok(())
     }
 
@@ -3611,5 +4110,118 @@ mod tests {
             CarState::at_rest().position,
             "car launches and moves forward after GO!"
         );
+    }
+
+    #[test]
+    fn state_8_post_stage_replay_plays_back_and_loops_recorded_run() {
+        let nodes = line();
+        let mut progress = StageProgress::new(&nodes, 0);
+        let mut session = GameplaySession::new(params(), InRaceScript::gameplay_harness());
+
+        // Drive through boot -> State 5 -> finish -> State 8.
+        let mut reached_state_8 = false;
+        for _ in 0..400 {
+            let _ = session.advance(&StationaryClock, frontend_menu(), forward(), &mut progress);
+            if session.state().id() == 8 {
+                // Hold State 8 open (as the live ResultsDirector does while displaying results).
+                session.event_mut().globals.results_550024 = true;
+                reached_state_8 = true;
+                break;
+            }
+        }
+        assert!(reached_state_8, "session must reach State 8 on finish");
+        let recorded = session.stage_replay_recorded_ticks();
+        assert!(recorded > 0, "State 5 must record driving ticks for replay");
+        let finish_cs = progress.finish_centiseconds();
+        assert!(finish_cs.is_some());
+
+        // Advance State 8 frames: replay starts at start_race, moves the car, and loops.
+        let mut positions = Vec::new();
+        let mut snap_count = 0usize;
+        for _ in 0..(recorded + 5) {
+            let _ = session.advance(
+                &StationaryClock,
+                frontend_menu(),
+                Controls::default(),
+                &mut progress,
+            );
+            assert_eq!(session.state().id(), 8);
+            assert!(session.is_stage_replay_playing());
+            if session.take_replay_camera_snap() {
+                snap_count += 1;
+            }
+            positions.push(session.car().position.x.raw());
+        }
+        assert!(
+            snap_count >= 2,
+            "replay must emit camera snap on start and loop wrap (got {snap_count})"
+        );
+        let min_x = *positions.iter().min().unwrap();
+        let max_x = *positions.iter().max().unwrap();
+        assert!(
+            max_x > min_x,
+            "car must visibly move during State-8 post-stage replay (min={min_x}, max={max_x})"
+        );
+        assert_eq!(
+            progress.finish_centiseconds(),
+            finish_cs,
+            "State-8 replay playback must not mutate finished stage time"
+        );
+    }
+
+    #[test]
+    fn state_8_replay_keyframes_and_seek_restore_exact_mid_stage_pose() {
+        // Long enough straight line so the run lasts > 60 ticks and captures >= 2 keyframes.
+        let nodes: Vec<CatNode> = (1..=12)
+            .map(|i| CatNode {
+                position: [(i * 40) << 16, 0, 0],
+                direction: [1 << 16, 0, 0],
+                split_flag: 0b1,
+                reserved: 0,
+                seq_index: 0,
+            })
+            .collect();
+        let mut progress = StageProgress::new(&nodes, 0);
+        let mut session = GameplaySession::new(params(), InRaceScript::gameplay_harness());
+        let mut recorded_x = Vec::new();
+        for _ in 0..800 {
+            if session.state().id() == 5 {
+                recorded_x.push(session.car().position.x.raw());
+            }
+            let _ = session.advance(&StationaryClock, frontend_menu(), forward(), &mut progress);
+            if session.state().id() == 8 {
+                session.event_mut().globals.results_550024 = true;
+                break;
+            }
+        }
+        assert_eq!(session.state().id(), 8);
+        let recorded = session.stage_replay_recorded_ticks();
+        assert!(
+            recorded >= 60,
+            "need >= 60 ticks for mid-stage keyframe test (got {recorded})"
+        );
+        assert!(
+            session.stage_replay_keyframe_count() >= 2,
+            "FUN_0046c7d0 must capture periodic seek keyframes every 50 ticks"
+        );
+
+        // Seek to tick 55 (past keyframe 50) and verify exact pose match.
+        assert!(session.seek_stage_replay(55).unwrap());
+        assert_eq!(session.stage_replay_tick(), 55);
+        assert!(session.take_replay_camera_snap());
+        assert_eq!(session.car().position.x.raw(), recorded_x[55]);
+
+        // Pausing holds the car position steady.
+        session.set_stage_replay_paused(true);
+        assert!(session.is_stage_replay_paused());
+        let paused_x = session.car().position.x.raw();
+        let _ = session.advance(
+            &StationaryClock,
+            frontend_menu(),
+            Controls::default(),
+            &mut progress,
+        );
+        assert_eq!(session.car().position.x.raw(), paused_x);
+        session.set_stage_replay_paused(false);
     }
 }

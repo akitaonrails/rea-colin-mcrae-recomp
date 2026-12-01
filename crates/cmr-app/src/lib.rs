@@ -86,7 +86,7 @@ use cmr_core::prang_sound::{
 };
 use cmr_core::race_hud_plan::{
     CommonGaugeInset, RaceHudBitmap, RaceHudFont, RaceHudPlanError, RaceHudPreparedInputs,
-    plan_common_gauge_border_fragments, plan_normal_single_player_race_hud,
+    plan_common_gauge_border_fragments,
 };
 use cmr_core::race_state::{
     CarState, Controls, FirstWheelParams, FourWheelIterationParams, FourWheelPostprocessParams,
@@ -2196,6 +2196,13 @@ pub struct RaceHudAssets {
     white_pixel: IndexedBitmap,
     countdown_digits: IndexedBitmap,
     countdown_go: IndexedBitmap,
+    pacenote_arrows: IndexedBitmap,
+    pacenote_arrows_available: bool,
+    classic_dial_a: IndexedBitmap,
+    classic_dial_b: IndexedBitmap,
+    classic_dial_c: IndexedBitmap,
+    classic_needle: IndexedBitmap,
+    classic_dial_available: bool,
     numbers: BitmapFont,
     time_numbers: BitmapFont,
     place_numbers: BitmapFont,
@@ -2212,6 +2219,32 @@ impl RaceHudAssets {
             .unwrap_or_else(|_| common_gauge.clone());
         let countdown_go = load_race_hud_bitmap(store, RaceHudBitmap::CountdownGo)
             .unwrap_or_else(|_| common_gauge.clone());
+        let (pacenote_arrows, pacenote_arrows_available) =
+            match load_race_hud_bitmap(store, RaceHudBitmap::PacenoteArrows) {
+                Ok(bmp) => (bmp, true),
+                Err(_) => (common_gauge.clone(), false),
+            };
+        let (
+            classic_dial_a,
+            classic_dial_b,
+            classic_dial_c,
+            classic_needle,
+            classic_dial_available,
+        ) = match (
+            load_race_hud_bitmap(store, RaceHudBitmap::ClassicDialA640),
+            load_race_hud_bitmap(store, RaceHudBitmap::ClassicDialB640),
+            load_race_hud_bitmap(store, RaceHudBitmap::ClassicDialC640),
+            load_race_hud_bitmap(store, RaceHudBitmap::ClassicNeedle),
+        ) {
+            (Ok(a), Ok(b), Ok(c), Ok(n)) => (a, b, c, n, true),
+            _ => (
+                common_gauge.clone(),
+                common_gauge.clone(),
+                common_gauge.clone(),
+                common_gauge.clone(),
+                false,
+            ),
+        };
         let numbers = load_race_hud_font(store, RaceHudFont::Numbers640)?;
         let time_numbers = load_race_hud_font(store, RaceHudFont::TimeNumbers640)?;
         let place_numbers = load_race_hud_font(store, RaceHudFont::PlaceNumbers640)
@@ -2234,6 +2267,13 @@ impl RaceHudAssets {
             white_pixel,
             countdown_digits,
             countdown_go,
+            pacenote_arrows,
+            pacenote_arrows_available,
+            classic_dial_a,
+            classic_dial_b,
+            classic_dial_c,
+            classic_needle,
+            classic_dial_available,
             numbers,
             time_numbers,
             place_numbers,
@@ -2257,6 +2297,11 @@ impl RaceHudAssets {
             RaceHudBitmap::WhitePixel => &self.white_pixel,
             RaceHudBitmap::CountdownDigits => &self.countdown_digits,
             RaceHudBitmap::CountdownGo => &self.countdown_go,
+            RaceHudBitmap::PacenoteArrows => &self.pacenote_arrows,
+            RaceHudBitmap::ClassicDialA640 => &self.classic_dial_a,
+            RaceHudBitmap::ClassicDialB640 => &self.classic_dial_b,
+            RaceHudBitmap::ClassicDialC640 => &self.classic_dial_c,
+            RaceHudBitmap::ClassicNeedle => &self.classic_needle,
         }
     }
 
@@ -2333,6 +2378,8 @@ pub struct StageRenderResources {
     /// The car model as loaded, before any crash damage.
     car_scene_pristine: Option<C3dFile>,
     car_textures: Option<StageC3dTextures>,
+    /// Progressive car-body mud/dust state (`FUN_00458670` / `FUN_00459260`).
+    car_dirt: cmr_core::car_crash_damage::CarDirtState,
     race_hud: Option<RaceHudAssets>,
     /// The car shadows (`FUN_004a4f20`), once the race setup attached them.
     shadow: Option<StageShadow>,
@@ -2452,6 +2499,7 @@ impl StageRenderResources {
             car_scene: None,
             car_scene_pristine: None,
             car_textures: None,
+            car_dirt: cmr_core::car_crash_damage::CarDirtState::new(),
             race_hud: None,
             shadow: None,
             shadow_draws: Vec::new(),
@@ -2690,6 +2738,7 @@ impl StageRenderResources {
     /// model as loaded again and its fresh damage parts. `model` is the car
     /// model index `car +0x739`.
     fn fresh_car_damage(&mut self, model: u8) -> Option<cmr_core::car_crash_damage::CarDamage> {
+        self.car_dirt.reset();
         let pristine = self.car_scene_pristine.as_ref()?;
         let mut damage = cmr_core::car_crash_damage::CarDamage::from_c3d(pristine, false, model)?;
         if let Some(lamps) = self.lamps.as_ref() {
@@ -2711,8 +2760,17 @@ impl StageRenderResources {
     }
 
     /// Rewrite the GPU's car prims from the live meshes (the vertex
-    /// normals stay the model's).
+    /// normals stay the model's), applying progressive mud/dust tinting and
+    /// optional Jelly-Car wobble (`FUN_0041d790`, `live_cfg[0x26] & 1`).
     fn sync_gpu_car(&mut self, damage: &cmr_core::car_crash_damage::CarDamage) {
+        self.sync_gpu_car_with_jelly(damage, None);
+    }
+
+    fn sync_gpu_car_with_jelly(
+        &mut self,
+        damage: &cmr_core::car_crash_damage::CarDamage,
+        jelly: Option<(u32, &[i32; cmr_core::fixed_point::TRIG_TABLE_LEN])>,
+    ) {
         let (Some(gpu), Some(scene)) = (self.gpu.as_mut(), self.car_scene.as_ref()) else {
             return;
         };
@@ -2732,10 +2790,20 @@ impl StageRenderResources {
                         let n = entries
                             .get(usize::from(entry))
                             .map_or([0; 3], |e| e.normal_q16());
+                        let w = jelly.map_or([0; 3], |(tick, trig)| {
+                            cmr_core::car_crash_damage::jelly_wobble_offset_41d790(*p, tick, trig)
+                        });
                         cmr_gpu_contract::C3dStageVertex::from_raw_components([
-                            p[0], p[1], p[2], uv[0], uv[1], n[0], n[1], n[2],
+                            p[0].wrapping_add(w[0]),
+                            p[1].wrapping_add(w[1]),
+                            p[2].wrapping_add(w[2]),
+                            uv[0],
+                            uv[1],
+                            n[0],
+                            n[1],
+                            n[2],
                         ])
-                        .with_diffuse_rgba([0xff, 0xff, 0xff, 0])
+                        .with_diffuse_rgba(self.car_dirt.vertex_diffuse_rgba(p[1]))
                     })
                     .collect();
                 if let Err(error) =
@@ -2891,6 +2959,98 @@ impl StageRenderResources {
                 &[0xaa, 0x9b, 0x6c]
             });
         }
+        // `FUN_0048b960`: load `IMAGES\SNOW.BMP` for falling snowflakes and build
+        // a 2x2 white pixel bitmap for falling rain streaks (`0x48cd68`).
+        if let Some(snow_bmp) = store
+            .as_ref()
+            .and_then(|s| {
+                s.load("Game/IMAGES/SNOW.BMP")
+                    .or_else(|_| s.load("Game/images/snow.bmp"))
+                    .ok()
+            })
+            .and_then(|bytes| {
+                cmr_formats::bitmap::parse_indexed_bitmap(&bytes, BitmapLimits::default()).ok()
+            })
+        {
+            textures.insert(PRECIP_SNOW_TEXTURE_KEY, snow_bmp);
+        }
+        {
+            let mut pal = vec![
+                cmr_formats::bitmap::BitmapPaletteEntry {
+                    blue: 0,
+                    green: 0,
+                    red: 0,
+                    reserved: 0,
+                };
+                256
+            ];
+            pal[1] = cmr_formats::bitmap::BitmapPaletteEntry {
+                blue: 0xff,
+                green: 0xff,
+                red: 0xff,
+                reserved: 0,
+            };
+            textures.insert(
+                PRECIP_RAIN_TEXTURE_KEY,
+                cmr_formats::bitmap::IndexedBitmap {
+                    metadata: cmr_formats::bitmap::BitmapMetadata {
+                        reserved_1: 0,
+                        reserved_2: 0,
+                        x_pixels_per_meter: 0,
+                        y_pixels_per_meter: 0,
+                        important_colors: 0,
+                    },
+                    width: 2,
+                    height: 2,
+                    row_stride: 4,
+                    source_was_top_down: true,
+                    palette: pal,
+                    pixels: vec![1, 1, 1, 1],
+                    stored_pixels: vec![1, 1, 0, 0, 1, 1, 0, 0],
+                },
+            );
+            let mut spark_pal = vec![
+                cmr_formats::bitmap::BitmapPaletteEntry {
+                    blue: 0,
+                    green: 0,
+                    red: 0,
+                    reserved: 0,
+                };
+                256
+            ];
+            let [sr, sg, sb, _] = cmr_core::car_particles::COLLISION_SPARK_RGBA;
+            spark_pal[1] = cmr_formats::bitmap::BitmapPaletteEntry {
+                blue: sb,
+                green: sg,
+                red: sr,
+                reserved: 0,
+            };
+            textures.insert(
+                SPARK_TEXTURE_KEY,
+                cmr_formats::bitmap::IndexedBitmap {
+                    metadata: cmr_formats::bitmap::BitmapMetadata {
+                        reserved_1: 0,
+                        reserved_2: 0,
+                        x_pixels_per_meter: 0,
+                        y_pixels_per_meter: 0,
+                        important_colors: 0,
+                    },
+                    width: 2,
+                    height: 2,
+                    row_stride: 4,
+                    source_was_top_down: true,
+                    palette: spark_pal,
+                    pixels: vec![1, 1, 1, 1],
+                    stored_pixels: vec![1, 1, 0, 0, 1, 1, 0, 0],
+                },
+            );
+        }
+        let precipitation = cmr_core::weather::PrecipitationSystem::new(
+            weather.weather_type,
+            weather.detail,
+            night,
+        );
+        let sky_overlay = SkyOverlayAssets::load(store.as_ref(), weather);
         self.particles = Some(StageParticles {
             system: cmr_core::car_particles::ParticleSystem::new(1, true),
             tables: surfaces.store.tables().values.to_vec(),
@@ -2910,6 +3070,13 @@ impl StageRenderResources {
             mark_surfaces,
             ambient,
             textures,
+            precipitation,
+            sky_overlay,
+            sparks: cmr_core::car_particles::CollisionSparkSystem::new(),
+            lightning: cmr_core::weather::LightningFlashState::new(
+                weather.weather_type,
+                weather.detail,
+            ),
         });
     }
 
@@ -3084,6 +3251,440 @@ impl StageRenderResources {
         };
         particles.system.spawn(&[car], &stage, rng, trig);
         particles.system.update(rng);
+        // `FUN_0041ab00` / `FUN_0041a960`: emit collision sparks on barrier/scenery
+        // or tumble impacts and advance active spark streaks.
+        let car_state = session.car();
+        let origin = [
+            car_state.position.x.raw(),
+            car_state.position.y.raw().wrapping_add(0x8000),
+            car_state.position.z.raw(),
+        ];
+        let vel = [
+            car_state.velocity.x.raw(),
+            car_state.velocity.y.raw(),
+            car_state.velocity.z.raw(),
+        ];
+        let mut max_sev = 0i32;
+        for impact in session.last_static_impacts() {
+            max_sev = max_sev.max(impact.severity.abs());
+        }
+        if session.last_tumble_impact().is_some() {
+            max_sev = max_sev.max(0xc000);
+        }
+        if max_sev > 0 && enabled {
+            particles.sparks.emit(origin, vel, max_sev, rng);
+        }
+        particles.sparks.tick();
+        let weather_wet = particles.weather_type == 1 || particles.weather_type == 2;
+        let dirt_changed = if let Some(words) = session.surface_sound_words() {
+            self.car_dirt.tick(
+                words.speed_ec,
+                words.surfaces.map(|s| s.max(0) as u8),
+                [
+                    words.contact[0],
+                    words.contact[1],
+                    words.contact[2],
+                    words.contact[3],
+                ],
+                weather_wet,
+            )
+        } else {
+            false
+        };
+        if dirt_changed && let Some(damage) = session.car_damage() {
+            self.sync_gpu_car(damage);
+        }
+    }
+
+    /// One 25 Hz sim tick of falling rain/snow (`FUN_0048c080` + `FUN_0048c230`
+    /// + `FUN_0048c620`) anchored around the live camera.
+    fn tick_precipitation(
+        &mut self,
+        camera_world: &[i32; 16],
+        rng: &mut GameLcg,
+        trig: &[i32; cmr_core::fixed_point::TRIG_TABLE_LEN],
+    ) {
+        let Some(particles) = self.particles.as_mut() else {
+            return;
+        };
+        let camera_pos = [camera_world[12], camera_world[13], camera_world[14]];
+        let camera_fwd = [camera_world[8], camera_world[9], camera_world[10]];
+        particles
+            .precipitation
+            .tick(camera_pos, camera_fwd, rng, trig);
+        particles.lightning.tick(rng);
+    }
+
+    /// Composite clear-day sun/halo/lens-flare (`FUN_00483300..FUN_00483f60`),
+    /// clear-night moon/stars (`FUN_00484eb0`), and storm lightning flashes
+    /// (`FUN_0048cf20`) additively over the world frame and under the race HUD.
+    fn composite_sky_overlay(
+        &self,
+        frame: SoftwarePresentedFrame,
+        camera_world: &[i32; 16],
+        enabled: bool,
+        twinkle_phase: u32,
+    ) -> SoftwarePresentedFrame {
+        let Some(particles) = self.particles.as_ref() else {
+            return frame;
+        };
+        let extent = frame.extent();
+        let sprites = particles.sky_overlay.state.plan(
+            camera_world,
+            extent.width,
+            extent.height,
+            enabled,
+            twinkle_phase,
+        );
+        let flash_alpha = particles.lightning.current_alpha();
+        if sprites.is_empty() && flash_alpha == 0 {
+            return frame;
+        }
+        let w = usize::from(extent.width);
+        let h = usize::from(extent.height);
+        let palette = Box::new(*frame.palette());
+        let pixels = frame.pixels().to_vec();
+        let mut rgba8 = frame.rgba8().map(<[u8]>::to_vec).unwrap_or_else(|| {
+            let mut out = vec![0u8; w * h * 4];
+            for (i, &idx) in pixels.iter().enumerate() {
+                let c = palette[usize::from(idx)];
+                out[i * 4] = c.red;
+                out[i * 4 + 1] = c.green;
+                out[i * 4 + 2] = c.blue;
+                out[i * 4 + 3] = 255;
+            }
+            out
+        });
+        for sprite in &sprites {
+            let Some(bmp) = particles.sky_overlay.bitmaps.get(&sprite.kind) else {
+                continue;
+            };
+            if bmp.width == 0 || bmp.height == 0 || sprite.dst_w <= 0 || sprite.dst_h <= 0 {
+                continue;
+            }
+            let x0 = sprite.dst_x.max(0);
+            let y0 = sprite.dst_y.max(0);
+            let x1 = (sprite.dst_x + sprite.dst_w).min(w as i32);
+            let y1 = (sprite.dst_y + sprite.dst_h).min(h as i32);
+            let alpha = u32::from(sprite.alpha);
+            for ty in y0..y1 {
+                let sy = (((ty - sprite.dst_y) as u64 * u64::from(bmp.height))
+                    / (sprite.dst_h as u64))
+                    .min(u64::from(bmp.height - 1)) as usize;
+                let srow = sy * bmp.width as usize;
+                let drow = (ty as usize) * w;
+                for tx in x0..x1 {
+                    let sx = (((tx - sprite.dst_x) as u64 * u64::from(bmp.width))
+                        / (sprite.dst_w as u64))
+                        .min(u64::from(bmp.width - 1)) as usize;
+                    let idx = bmp.pixels[srow + sx];
+                    if idx == 0 {
+                        continue;
+                    }
+                    let Some(c) = bmp.palette.get(usize::from(idx)) else {
+                        continue;
+                    };
+                    if c.red == 0 && c.green == 0 && c.blue == 0 {
+                        continue;
+                    }
+                    let off = (drow + tx as usize) * 4;
+                    rgba8[off] = rgba8[off].saturating_add(((u32::from(c.red) * alpha) >> 8) as u8);
+                    rgba8[off + 1] =
+                        rgba8[off + 1].saturating_add(((u32::from(c.green) * alpha) >> 8) as u8);
+                    rgba8[off + 2] =
+                        rgba8[off + 2].saturating_add(((u32::from(c.blue) * alpha) >> 8) as u8);
+                }
+            }
+        }
+        if flash_alpha > 0 {
+            let boost = (u32::from(flash_alpha) * 3 / 4).min(255) as u8;
+            for px in rgba8.as_chunks_mut::<4>().0 {
+                px[0] = px[0].saturating_add(boost);
+                px[1] = px[1].saturating_add(boost);
+                px[2] = px[2].saturating_add(boost);
+            }
+        }
+        let Ok(out) =
+            SoftwarePresentedFrame::from_indexed(extent, pixels.into_boxed_slice(), palette)
+        else {
+            return frame;
+        };
+        out.with_rgba8(rgba8.into_boxed_slice()).unwrap_or(frame)
+    }
+
+    /// Composite a translucent Time-Trial ghost car rendered directly from the
+    /// pristine `.c3d` car mesh at its `SnapshotCarLane` 4x4 Q16.16 pose
+    /// (`FUN_0046c910` / `FUN_0046ca70`), with exact camera projection and
+    /// single-layer depth-tested alpha blending.
+    fn composite_ghost_car(
+        &self,
+        frame: SoftwarePresentedFrame,
+        camera_world: &[i32; 16],
+        ghost_pose: Option<&[i32; 16]>,
+    ) -> SoftwarePresentedFrame {
+        let Some(pose) = ghost_pose else {
+            return frame;
+        };
+        let Some(car_scene) = self.car_scene_pristine.as_ref() else {
+            return frame;
+        };
+        let extent = frame.extent();
+        let w = i32::from(extent.width);
+        let h = i32::from(extent.height);
+        if w == 0 || h == 0 {
+            return frame;
+        }
+        let inv_q16 = 1.0_f32 / 65536.0_f32;
+        let model_world = car_model_world_q16(pose);
+        let cx = camera_world[12] as f32 * inv_q16;
+        let cy = camera_world[13] as f32 * inv_q16;
+        let cz = camera_world[14] as f32 * inv_q16;
+        let rx = [
+            camera_world[0] as f32 * inv_q16,
+            camera_world[1] as f32 * inv_q16,
+            camera_world[2] as f32 * inv_q16,
+        ];
+        let ry = [
+            camera_world[4] as f32 * inv_q16,
+            camera_world[5] as f32 * inv_q16,
+            camera_world[6] as f32 * inv_q16,
+        ];
+        let rz = [
+            camera_world[8] as f32 * inv_q16,
+            camera_world[9] as f32 * inv_q16,
+            camera_world[10] as f32 * inv_q16,
+        ];
+        let (proj_w, proj_h, z_near, z_far) =
+            cmr_core::c3d_camera::gameplay_projection_default(w as u16, h as u16);
+        let focal_x = (w as f32) * z_near / proj_w.max(1e-4);
+        let focal_y = (h as f32) * z_near / proj_h.max(1e-4);
+        let half_w = w as f32 * 0.5;
+        let half_h = h as f32 * 0.5;
+
+        // Quick frustum check on car origin before allocating/rasterizing.
+        let odx = model_world[12] as f32 * inv_q16 - cx;
+        let ody = model_world[13] as f32 * inv_q16 - cy;
+        let odz = model_world[14] as f32 * inv_q16 - cz;
+        let ovz = odx * rz[0] + ody * rz[1] + odz * rz[2];
+        if ovz < -3.0 || ovz > z_far.min(280.0) {
+            return frame;
+        }
+
+        // Compose world matrices for each Group-0 car node from `model_world`.
+        let mul_affine = |a: &[i32; 16], b: &[i32; 16]| -> [i32; 16] {
+            let mut out = [0i32; 16];
+            for r in 0..3 {
+                for c in 0..3 {
+                    let s = (i64::from(a[c]) * i64::from(b[r * 4])
+                        + i64::from(a[4 + c]) * i64::from(b[r * 4 + 1])
+                        + i64::from(a[8 + c]) * i64::from(b[r * 4 + 2]))
+                        >> 16;
+                    out[r * 4 + c] = s as i32;
+                }
+            }
+            for c in 0..3 {
+                let t = ((i64::from(a[c]) * i64::from(b[12])
+                    + i64::from(a[4 + c]) * i64::from(b[13])
+                    + i64::from(a[8 + c]) * i64::from(b[14]))
+                    >> 16)
+                    + i64::from(a[12 + c]);
+                out[12 + c] = t as i32;
+            }
+            out[15] = 0x1_0000;
+            out
+        };
+        let nodes: Vec<_> = car_scene.group0_records().collect();
+        let records: Vec<_> = car_scene.group1_records().collect();
+        let mut node_worlds: Vec<[i32; 16]> = Vec::with_capacity(nodes.len());
+        for (idx, node) in nodes.iter().enumerate() {
+            let local = node.affine_matrix_q16();
+            let world = match node.parent_index() {
+                Some(parent) if parent < idx => mul_affine(&node_worlds[parent], &local),
+                _ => mul_affine(&model_world, &local),
+            };
+            node_worlds.push(world);
+        }
+
+        // Collect screen-space triangles for the ghost car mesh.
+        struct GhostTri {
+            p: [(f32, f32, f32); 3],
+            shade: f32,
+        }
+        let mut tris: Vec<GhostTri> = Vec::new();
+        for (node_idx, node) in nodes.iter().enumerate() {
+            let g1_idx = node.field_04_i16();
+            if g1_idx < 0 {
+                continue;
+            }
+            let Some(record) = records.get(g1_idx as usize) else {
+                continue;
+            };
+            let nw = &node_worlds[node_idx];
+            let grx = [
+                nw[0] as f32 * inv_q16,
+                nw[1] as f32 * inv_q16,
+                nw[2] as f32 * inv_q16,
+            ];
+            let gry = [
+                nw[4] as f32 * inv_q16,
+                nw[5] as f32 * inv_q16,
+                nw[6] as f32 * inv_q16,
+            ];
+            let grz = [
+                nw[8] as f32 * inv_q16,
+                nw[9] as f32 * inv_q16,
+                nw[10] as f32 * inv_q16,
+            ];
+            let gtx = nw[12] as f32 * inv_q16;
+            let gty = nw[13] as f32 * inv_q16;
+            let gtz = nw[14] as f32 * inv_q16;
+            let verts: Vec<_> = record.entries_32().collect();
+            let projected: Vec<Option<(f32, f32, f32, f32)>> = verts
+                .iter()
+                .map(|v| {
+                    let p = v.position_q16();
+                    let lx = p[0] as f32 * inv_q16;
+                    let ly = p[1] as f32 * inv_q16;
+                    let lz = p[2] as f32 * inv_q16;
+                    let wx = gtx + grx[0] * lx + gry[0] * ly + grz[0] * lz;
+                    let wy = gty + grx[1] * lx + gry[1] * ly + grz[1] * lz;
+                    let wz = gtz + grx[2] * lx + gry[2] * ly + grz[2] * lz;
+                    let dx = wx - cx;
+                    let dy = wy - cy;
+                    let dz = wz - cz;
+                    let vx = dx * rx[0] + dy * rx[1] + dz * rx[2];
+                    let vy = dx * ry[0] + dy * ry[1] + dz * ry[2];
+                    let vz = dx * rz[0] + dy * rz[1] + dz * rz[2];
+                    if vz <= z_near.max(0.4) || vz >= z_far {
+                        return None;
+                    }
+                    let n = v.normal_q16();
+                    let ny = (n[1] as f32 * inv_q16).clamp(-1.0, 1.0);
+                    let sx = half_w + (vx * focal_x) / vz;
+                    let sy = half_h - (vy * focal_y) / vz;
+                    Some((sx, sy, vz, ny))
+                })
+                .collect();
+            for face in record.entries_24() {
+                let [i0, i1, i2] = face.entry32_ordinals();
+                let (Some(v0), Some(v1), Some(v2)) = (
+                    projected.get(usize::from(i0)).copied().flatten(),
+                    projected.get(usize::from(i1)).copied().flatten(),
+                    projected.get(usize::from(i2)).copied().flatten(),
+                ) else {
+                    continue;
+                };
+                // Backface cull in screen space.
+                let area = (v1.0 - v0.0) * (v2.1 - v0.1) - (v1.1 - v0.1) * (v2.0 - v0.0);
+                if area.abs() < 0.25 {
+                    continue;
+                }
+                let ny_avg = ((v0.3 + v1.3 + v2.3) / 3.0).max(0.0);
+                let shade = 0.45 + 0.55 * ny_avg;
+                tris.push(GhostTri {
+                    p: [(v0.0, v0.1, v0.2), (v1.0, v1.1, v1.2), (v2.0, v2.1, v2.2)],
+                    shade,
+                });
+            }
+        }
+        if tris.is_empty() {
+            return frame;
+        }
+
+        // Compute tight screen bounding box for a lightweight local ghost z-buffer.
+        let mut bx0 = w;
+        let mut by0 = h;
+        let mut bx1 = 0;
+        let mut by1 = 0;
+        for tri in &tris {
+            for &(sx, sy, _) in &tri.p {
+                bx0 = bx0.min(sx.floor() as i32);
+                by0 = by0.min(sy.floor() as i32);
+                bx1 = bx1.max(sx.ceil() as i32);
+                by1 = by1.max(sy.ceil() as i32);
+            }
+        }
+        bx0 = bx0.clamp(0, w - 1);
+        by0 = by0.clamp(0, h - 1);
+        bx1 = bx1.clamp(0, w - 1);
+        by1 = by1.clamp(0, h - 1);
+        if bx1 < bx0 || by1 < by0 {
+            return frame;
+        }
+        let bw = (bx1 - bx0 + 1) as usize;
+        let bh = (by1 - by0 + 1) as usize;
+        let mut zbuf = vec![f32::INFINITY; bw * bh];
+        let mut shade_buf = vec![0.0_f32; bw * bh];
+
+        for tri in &tris {
+            let [(x0, y0, z0), (x1, y1, z1), (x2, y2, z2)] = tri.p;
+            let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+            let inv_area = 1.0 / area;
+            let min_x = (x0.min(x1).min(x2).floor() as i32).max(bx0);
+            let max_x = (x0.max(x1).max(x2).ceil() as i32).min(bx1);
+            let min_y = (y0.min(y1).min(y2).floor() as i32).max(by0);
+            let max_y = (y0.max(y1).max(y2).ceil() as i32).min(by1);
+            for py in min_y..=max_y {
+                let fy = py as f32 + 0.5;
+                let row = (py - by0) as usize * bw;
+                for px in min_x..=max_x {
+                    let fx = px as f32 + 0.5;
+                    let w0 = ((x1 - fx) * (y2 - fy) - (y1 - fy) * (x2 - fx)) * inv_area;
+                    let w1 = ((x2 - fx) * (y0 - fy) - (y2 - fy) * (x0 - fx)) * inv_area;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                        let z = w0 * z0 + w1 * z1 + w2 * z2;
+                        let cell = row + (px - bx0) as usize;
+                        if z < zbuf[cell] {
+                            zbuf[cell] = z;
+                            shade_buf[cell] = tri.shade;
+                        }
+                    }
+                }
+            }
+        }
+
+        let wu = w as usize;
+        let hu = h as usize;
+        let palette = Box::new(*frame.palette());
+        let pixels = frame.pixels().to_vec();
+        let mut rgba8 = frame.rgba8().map(<[u8]>::to_vec).unwrap_or_else(|| {
+            let mut out = vec![0u8; wu * hu * 4];
+            for (i, &idx) in pixels.iter().enumerate() {
+                let c = palette[usize::from(idx)];
+                out[i * 4] = c.red;
+                out[i * 4 + 1] = c.green;
+                out[i * 4 + 2] = c.blue;
+                out[i * 4 + 3] = 255;
+            }
+            out
+        });
+        // Single-layer translucent holographic cyan-silver blend over the ghost silhouette.
+        for ly in 0..bh {
+            let py = (by0 as usize) + ly;
+            let row = ly * bw;
+            for lx in 0..bw {
+                let shade = shade_buf[row + lx];
+                if shade <= 0.0 {
+                    continue;
+                }
+                let px = (bx0 as usize) + lx;
+                let off = (py * wu + px) * 4;
+                let gr = (145.0 * shade) as u32;
+                let gg = (225.0 * shade) as u32;
+                let gb = (255.0 * shade) as u32;
+                // Alpha = 42% (107/255)
+                rgba8[off] = ((u32::from(rgba8[off]) * 148 + gr * 107) / 255) as u8;
+                rgba8[off + 1] = ((u32::from(rgba8[off + 1]) * 148 + gg * 107) / 255) as u8;
+                rgba8[off + 2] = ((u32::from(rgba8[off + 2]) * 148 + gb * 107) / 255) as u8;
+            }
+        }
+        let Ok(out) =
+            SoftwarePresentedFrame::from_indexed(extent, pixels.into_boxed_slice(), palette)
+        else {
+            return frame;
+        };
+        out.with_rgba8(rgba8.into_boxed_slice()).unwrap_or(frame)
     }
 
     /// `FUN_00428b80` for the player's viewport: the sprites in their
@@ -3153,6 +3754,34 @@ impl StageRenderResources {
                 flip: billboard.flip,
                 key: (billboard.sprites, billboard.frame),
             });
+        }
+        for quad in particles.precipitation.billboards(right, up, forward) {
+            let key = if quad.is_snow {
+                PRECIP_SNOW_TEXTURE_KEY
+            } else {
+                PRECIP_RAIN_TEXTURE_KEY
+            };
+            if !particles.textures.contains_key(&key) {
+                continue;
+            }
+            self.sprite_draws.push(SpriteDraw {
+                corners: quad.corners,
+                alpha: quad.alpha,
+                grey: quad.grey,
+                flip: false,
+                key,
+            });
+        }
+        if particles.textures.contains_key(&SPARK_TEXTURE_KEY) {
+            for spark in particles.sparks.streaks(right, forward) {
+                self.sprite_draws.push(SpriteDraw {
+                    corners: spark.corners,
+                    alpha: spark.alpha,
+                    grey: 0xff,
+                    flip: false,
+                    key: SPARK_TEXTURE_KEY,
+                });
+            }
         }
     }
 
@@ -4092,7 +4721,13 @@ struct SubtickRenderSnapshot {
     hud_input: RaceHudPreparedInputs,
     checkpoint_hud: cmr_core::race_hud_plan::RaceHudCheckpointInputs,
     hud_countdown: Option<cmr_core::race_hud_plan::RaceHudCountdown>,
+    pacenote_arrows: Vec<cmr_core::pacenote_schedule::PacenoteArrowSprite>,
+    lens_flare_enabled: bool,
+    twinkle_phase: u32,
+    display_mode: cmr_core::race_hud_plan::GameDisplayMode,
+    use_classic_dial: bool,
     show_hud: bool,
+    ghost_pose: Option<[i32; 16]>,
 }
 
 /// The windowed session's camera state is the recovered multi-mode view
@@ -4117,6 +4752,14 @@ struct ViewHarness {
     prev_tick_pose: Option<([i32; 16], [i32; 16], CarState)>,
     /// The current 40 ms period's interpolation endpoints for sub-tick rendering.
     subtick_snapshot: Option<Box<SubtickRenderSnapshot>>,
+    /// Sticky active driving input mode (`true` = gamepad/analog, `false` = keyboard).
+    /// Prevents `steer_analog` (`ctl + 0x410`) from flipping to keyboard mode
+    /// whenever the gamepad stick or triggers pass through neutral.
+    active_input_is_gamepad: bool,
+    /// Edge-detection mask for State-8 interactive replay controls (P / [ / ] / Home).
+    prev_replay_keys: u8,
+    /// Stateful force-feedback mixer (`FUN_00433750` / `FUN_00433ac0` / `FUN_00433ec0`).
+    ffb: cmr_core::force_feedback::FfbRumbleMixer,
 }
 
 impl ViewHarness {
@@ -4151,6 +4794,9 @@ impl ViewHarness {
             subtick_enabled: false,
             prev_tick_pose: None,
             subtick_snapshot: None,
+            active_input_is_gamepad: false,
+            prev_replay_keys: 0,
+            ffb: cmr_core::force_feedback::FfbRumbleMixer::new(),
         }
     }
 
@@ -4216,6 +4862,27 @@ impl ViewHarness {
 
 fn analog_driving_is_active(pad: &GamepadDrivingState) -> bool {
     pad.has_driving_input()
+}
+
+/// Sticky driving input mode selector: stays in gamepad/analog mode when the
+/// stick or triggers momentarily pass through neutral, so `steer_analog`
+/// (`ctl + 0x410`) does not oscillate mid-corner. Switches cleanly on
+/// intentional input from the other device or gamepad disconnect.
+fn select_driving_input_mode(
+    was_gamepad: bool,
+    pad_connected: bool,
+    pad_active: bool,
+    keyboard_active: bool,
+) -> bool {
+    if !pad_connected {
+        false
+    } else if pad_active {
+        true
+    } else if keyboard_active {
+        false
+    } else {
+        was_gamepad
+    }
 }
 
 /// Recovered speed-display multiplier applied to the reconstructed Q16 velocity
@@ -4432,27 +5099,62 @@ fn compose_live_race_hud(
     frame: SoftwarePresentedFrame,
     input: RaceHudPreparedInputs,
 ) -> Result<SoftwarePresentedFrame, StageFrameError> {
-    compose_live_race_hud_with_countdown(resources, frame, input, None, None)
+    compose_live_race_hud_with_countdown(
+        resources,
+        frame,
+        input,
+        None,
+        None,
+        &[],
+        cmr_core::race_hud_plan::GameDisplayMode::Full,
+        false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
+/// Live race HUD and results overlay compositor (`FUN_0042aba0` / `FUN_0042efb0`).
 fn compose_live_race_hud_with_countdown(
     resources: &StageRenderResources,
     frame: SoftwarePresentedFrame,
     input: RaceHudPreparedInputs,
     checkpoint: Option<&cmr_core::race_hud_plan::RaceHudCheckpointInputs>,
     countdown: Option<cmr_core::race_hud_plan::RaceHudCountdown>,
+    pacenote_arrows: &[cmr_core::pacenote_schedule::PacenoteArrowSprite],
+    display_mode: cmr_core::race_hud_plan::GameDisplayMode,
+    use_classic_dial: bool,
 ) -> Result<SoftwarePresentedFrame, StageFrameError> {
     let assets = resources
         .race_hud()
         .ok_or(StageFrameError::MissingHudAssets)?;
-    let mut commands =
-        plan_common_gauge_border_fragments(input.viewport).map_err(StageFrameError::HudPlan)?;
-    let plan = plan_normal_single_player_race_hud(input).map_err(StageFrameError::HudPlan)?;
-    commands.extend_from_slice(plan.commands());
-    if let Some(checkpoint) = checkpoint {
+    let classic = use_classic_dial && assets.classic_dial_available;
+    let mut commands = Vec::new();
+    if display_mode.shows_progress_and_splits() && !classic {
+        commands.extend(
+            plan_common_gauge_border_fragments(input.viewport).map_err(StageFrameError::HudPlan)?,
+        );
+    }
+    if display_mode.shows_gauges() {
+        let plan = if classic {
+            cmr_core::race_hud_plan::plan_classic_single_player_race_hud(input, display_mode)
+                .map_err(StageFrameError::HudPlan)?
+        } else {
+            cmr_core::race_hud_plan::plan_race_hud_for_display_mode(input, display_mode)
+                .map_err(StageFrameError::HudPlan)?
+        };
+        commands.extend_from_slice(plan.commands());
+    }
+    if display_mode.shows_progress_and_splits()
+        && let Some(checkpoint) = checkpoint
+    {
         commands.extend(cmr_core::race_hud_plan::plan_race_checkpoint_hud(
             input.viewport,
             checkpoint,
+        ));
+    }
+    if assets.pacenote_arrows_available && !pacenote_arrows.is_empty() {
+        commands.extend(cmr_core::race_hud_plan::plan_pacenote_arrow_hud(
+            input.viewport,
+            pacenote_arrows,
         ));
     }
     if let Some(countdown) = countdown
@@ -4461,14 +5163,103 @@ fn compose_live_race_hud_with_countdown(
     {
         commands.push(cmd);
     }
-    compose_race_hud_commands(
+    if commands.is_empty() {
+        return Ok(frame);
+    }
+    let frame = compose_race_hud_commands(
         frame,
         &commands,
         |font| assets.font(font),
         |bitmap| assets.bitmap(bitmap),
     )
     .map(|(frame, _)| frame)
-    .map_err(StageFrameError::HudCompose)
+    .map_err(StageFrameError::HudCompose)?;
+    if classic && display_mode.shows_gauges() {
+        Ok(draw_classic_tachometer_needle(
+            frame,
+            &assets.classic_needle,
+            input.rev_q16,
+        ))
+    } else {
+        Ok(frame)
+    }
+}
+
+/// Draw the rotated classic tachometer needle (`images/osdnew/High/classic/needle.bmp`,
+/// `FUN_00460c40` at `0x460f40..0x460f8e`) around the classic dial pivot `(604, 333)`
+/// in 640x480 space, scaled to the current viewport.
+fn draw_classic_tachometer_needle(
+    frame: SoftwarePresentedFrame,
+    needle: &IndexedBitmap,
+    rev_q16: i32,
+) -> SoftwarePresentedFrame {
+    if needle.width == 0 || needle.height == 0 {
+        return frame;
+    }
+    let extent = frame.extent();
+    let w = usize::from(extent.width);
+    let h = usize::from(extent.height);
+    if w == 0 || h == 0 {
+        return frame;
+    }
+    let palette = Box::new(*frame.palette());
+    let pixels = frame.pixels().to_vec();
+    let mut rgba8 = frame.rgba8().map(<[u8]>::to_vec).unwrap_or_else(|| {
+        let mut out = vec![0u8; w * h * 4];
+        for (i, &idx) in pixels.iter().enumerate() {
+            let c = palette[usize::from(idx)];
+            out[i * 4] = c.red;
+            out[i * 4 + 1] = c.green;
+            out[i * 4 + 2] = c.blue;
+            out[i * 4 + 3] = 255;
+        }
+        out
+    });
+    let scale_x = f32::from(extent.width) / 640.0;
+    let scale_y = f32::from(extent.height) / 480.0;
+    let pivot_x = 604.0 * scale_x;
+    let pivot_y = 333.0 * scale_y;
+    let t = (f32::from(rev_q16.clamp(0, 0x1_0000) as u16) / 65536.0).clamp(0.0, 1.0);
+    let angle = (-130.0f32 + t * 240.0).to_radians();
+    let (sin_a, cos_a) = angle.sin_cos();
+    let half_w = (needle.width as f32 * 0.5) * scale_x;
+    let len_h = (needle.height as f32) * scale_y;
+    let radius = half_w.hypot(len_h).ceil() as i32;
+    let x0 = (pivot_x as i32 - radius).max(0);
+    let y0 = (pivot_y as i32 - radius).max(0);
+    let x1 = (pivot_x as i32 + radius).min(w as i32);
+    let y1 = (pivot_y as i32 + radius).min(h as i32);
+    let nw = needle.width as f32;
+    let nh = needle.height as f32;
+    for ty in y0..y1 {
+        let dy = (ty as f32 - pivot_y) / scale_y;
+        let drow = (ty as usize) * w;
+        for tx in x0..x1 {
+            let dx = (tx as f32 - pivot_x) / scale_x;
+            let lx = dx * cos_a + dy * sin_a + nw * 0.5;
+            let ly = -dx * sin_a + dy * cos_a + nh * 0.85;
+            if lx < 0.0 || lx >= nw || ly < 0.0 || ly >= nh {
+                continue;
+            }
+            let idx = needle.pixels[(ly as usize) * (needle.width as usize) + (lx as usize)];
+            if idx == 0 {
+                continue;
+            }
+            let Some(c) = needle.palette.get(usize::from(idx)) else {
+                continue;
+            };
+            let off = (drow + tx as usize) * 4;
+            rgba8[off] = c.red;
+            rgba8[off + 1] = c.green;
+            rgba8[off + 2] = c.blue;
+            rgba8[off + 3] = 255;
+        }
+    }
+    let Ok(out) = SoftwarePresentedFrame::from_indexed(extent, pixels.into_boxed_slice(), palette)
+    else {
+        return frame;
+    };
+    out.with_rgba8(rgba8.into_boxed_slice()).unwrap_or(frame)
 }
 
 fn compose_world_for_route<F>(
@@ -5515,7 +6306,91 @@ struct StageParticles {
         (cmr_core::car_particles::Sprites, usize),
         cmr_formats::bitmap::IndexedBitmap,
     >,
+    /// Falling rain streaks / `IMAGES\SNOW.BMP` snowflakes (`FUN_0048b960` /
+    /// `FUN_0048c080` / `FUN_0048c230` / `FUN_0048c620`).
+    precipitation: cmr_core::weather::PrecipitationSystem,
+    /// Sky sun, lens flare, moon, and starfield overlay (`FUN_00482d10`,
+    /// `FUN_00483060`, `FUN_00484130`, `FUN_00484eb0`).
+    sky_overlay: SkyOverlayAssets,
+    /// Barrier/scenery impact collision sparks (`FUN_0041a900` / `FUN_0041a960` /
+    /// `FUN_0041ab00`).
+    sparks: cmr_core::car_particles::CollisionSparkSystem,
+    /// Heavy-storm lightning flash (`FUN_0048cec0` / `FUN_0048cf20`).
+    lightning: cmr_core::weather::LightningFlashState,
 }
+
+struct SkyOverlayAssets {
+    state: cmr_core::weather::SkyOverlayState,
+    bitmaps: std::collections::HashMap<
+        cmr_core::weather::SkyOverlaySpriteKind,
+        cmr_formats::bitmap::IndexedBitmap,
+    >,
+}
+
+impl SkyOverlayAssets {
+    fn load(store: Option<&AssetStore>, weather: StageWeather) -> Self {
+        use cmr_core::weather::{LENS_FLARE_RING_COUNT, SkyOverlaySpriteKind, SkyOverlayState};
+        let mut bitmaps = std::collections::HashMap::new();
+        let load_one = |candidates: &[&str]| -> Option<cmr_formats::bitmap::IndexedBitmap> {
+            let store = store?;
+            for path in candidates {
+                if let Ok(bytes) = store.load(path)
+                    && let Ok(bmp) =
+                        cmr_formats::bitmap::parse_indexed_bitmap(&bytes, BitmapLimits::default())
+                {
+                    return Some(bmp);
+                }
+            }
+            None
+        };
+        if let Some(bmp) = load_one(&["Game/images/lensflr/sun.bmp", "Game/IMAGES/LENSFLR/SUN.BMP"])
+        {
+            bitmaps.insert(SkyOverlaySpriteKind::Sun, bmp);
+        }
+        if let Some(bmp) = load_one(&[
+            "Game/images/lensflr/sunhalo.bmp",
+            "Game/IMAGES/LENSFLR/SUNHALO.BMP",
+        ]) {
+            bitmaps.insert(SkyOverlaySpriteKind::SunHalo, bmp);
+        }
+        for i in 0..LENS_FLARE_RING_COUNT {
+            let lo = format!("Game/images/lensflr/{}.bmp", i + 1);
+            let hi = format!("Game/IMAGES/LENSFLR/{}.BMP", i + 1);
+            if let Some(bmp) = load_one(&[&lo, &hi]) {
+                bitmaps.insert(SkyOverlaySpriteKind::LensFlare(i as u8), bmp);
+            }
+        }
+        if let Some(bmp) = load_one(&[
+            "Game/IMAGES/LENSFLR/MOON.BMP",
+            "Game/images/lensflr/moon.bmp",
+        ]) {
+            bitmaps.insert(SkyOverlaySpriteKind::Moon, bmp);
+        }
+        if let Some(bmp) = load_one(&[
+            "Game/IMAGES/LENSFLR/STAR.BMP",
+            "Game/images/lensflr/star.bmp",
+        ]) {
+            bitmaps.insert(SkyOverlaySpriteKind::Star, bmp);
+        }
+        let mut rng = GameLcg::new(0x1357_9bdf);
+        let trig = cmr_core::fixed_point::build_sine_table();
+        let state = SkyOverlayState::new(
+            weather.weather_type,
+            weather.lighting,
+            None,
+            &mut rng,
+            &trig,
+        );
+        Self { state, bitmaps }
+    }
+}
+
+const PRECIP_SNOW_TEXTURE_KEY: (cmr_core::car_particles::Sprites, usize) =
+    (cmr_core::car_particles::Sprites::Dust, 100);
+const PRECIP_RAIN_TEXTURE_KEY: (cmr_core::car_particles::Sprites, usize) =
+    (cmr_core::car_particles::Sprites::Dust, 101);
+const SPARK_TEXTURE_KEY: (cmr_core::car_particles::Sprites, usize) =
+    (cmr_core::car_particles::Sprites::Dust, 102);
 
 /// One planned sprite: its corners in world units and its texture key.
 struct SpriteDraw {
@@ -5671,6 +6546,36 @@ impl FrontEndConfig {
     #[cfg(test)]
     fn new(stage: &str, car: u8) -> Self {
         Self::with_default_table(stage, car, None, None, b"Player", Language::English)
+    }
+
+    fn ghost_file_path(&self, country: u8, stage: u8) -> Option<PathBuf> {
+        let dir = self.file.as_ref()?.parent()?;
+        Some(dir.join(format!("ghost_c{country}_s{stage}.cmrg")))
+    }
+
+    fn load_time_trial_ghost(
+        &self,
+        country: u8,
+        stage: u8,
+    ) -> Option<cmr_core::replay::TimeTrialGhostRecording> {
+        let path = self.ghost_file_path(country, stage)?;
+        let bytes = std::fs::read(path).ok()?;
+        cmr_core::replay::TimeTrialGhostRecording::from_bytes(&bytes).ok()
+    }
+
+    fn save_time_trial_ghost(
+        &self,
+        country: u8,
+        stage: u8,
+        ghost: &cmr_core::replay::TimeTrialGhostRecording,
+    ) {
+        let Some(path) = self.ghost_file_path(country, stage) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, ghost.to_bytes());
     }
 
     /// [`FrontEndConfig::new`] with the executable's default hi-score and
@@ -6061,7 +6966,17 @@ fn advance_game_frame<C: HostClock>(
         menu_inputs.preload_done = done;
         screen = frame;
     }
-    let drive = if let Some(pad) = input.gamepad.filter(|pad| analog_driving_is_active(pad)) {
+    let pad_active = input.gamepad.is_some_and(analog_driving_is_active);
+    let keyboard_active = input.keys.has_any_keyboard_down();
+    camera.active_input_is_gamepad = select_driving_input_mode(
+        camera.active_input_is_gamepad,
+        input.gamepad.is_some(),
+        pad_active,
+        keyboard_active,
+    );
+    let drive = if camera.active_input_is_gamepad
+        && let Some(pad) = input.gamepad
+    {
         analog.poll(
             pad.steer_axis(),
             pad.pedal_axis(),
@@ -6075,6 +6990,9 @@ fn advance_game_frame<C: HostClock>(
     let controls = drive.controls;
     let change_view = drive.car.change_view_fired;
     let steer_analog = drive.car.steer_analog;
+    // Interactive State-8 replay controls (`FUN_0046c7d0` / `FUN_0046ca70`):
+    // P toggles pause, [ / ] seek ±2s via keyframes, Home restarts from tick 0.
+    apply_state_8_replay_keys(session, input.keys, &mut camera.prev_replay_keys);
     // The session draws on the game's one `rand()`.
     *session.rng_mut() = camera.rng;
     if let Some(mixer) = input.audio {
@@ -6097,7 +7015,7 @@ fn advance_game_frame<C: HostClock>(
             .map_err(SessionFourWheelError::Producer)?
     };
     camera.rng = *session.rng_mut();
-    if session.last_reset().camera_reset {
+    if session.last_reset().camera_reset || session.take_replay_camera_snap() {
         camera.snap();
     }
     if let Some(event) = session.take_start_camera_event() {
@@ -6137,19 +7055,32 @@ fn advance_game_frame<C: HostClock>(
     {
         resources.apply_car_damage(damage);
     }
-    if session.take_damage_writeback() && session.event().cfg.mode_166 & 3 != 2 {
+    if session.take_damage_writeback() {
         let event = session.event();
-        let carry = event.globals.school_d3ca88 || event.cfg.cursor_168 & 0xf0 != 0x50;
-        let fractions = session.car_setup().setup_800;
-        let live = cmr_core::config_commit::live_mut(&mut config.image);
-        cmr_core::car_damage::stage_end(&mut live[0x9a..0xb6], &fractions, carry);
+        if event.cfg.mode_166 & 3 != 2 {
+            let carry = event.globals.school_d3ca88 || event.cfg.cursor_168 & 0xf0 != 0x50;
+            let fractions = session.car_setup().setup_800;
+            let live = cmr_core::config_commit::live_mut(&mut config.image);
+            cmr_core::car_damage::stage_end(&mut live[0x9a..0xb6], &fractions, carry);
+        } else {
+            let country = event.cfg.cursor_168 & 0xf;
+            let stage_idx = event.cfg.cursor_168 >> 4;
+            let car_sel = event.cfg.car_0b6 & 0xf;
+            let finish_cs =
+                elapsed_centiseconds(session.stage_clock(), Fixed16::ZERO).max(0) as u32;
+            if let Some(new_ghost) = session.build_new_best_ghost(finish_cs, car_sel) {
+                config.save_time_trial_ghost(country, stage_idx, &new_ghost);
+                session.set_time_trial_ghost(Some(new_ghost));
+            }
+        }
     }
     // The wheel particles' spawn and update ride the sim tick
     // (`DAT_0054f8b0`: the options' effects bit and `cfg[0x26] & 2`).
     let live_cfg = cmr_core::config_commit::live(&config.image);
     let particles_enabled = config.image[0x10] & 0x80 != 0 && live_cfg[0x26] & 2 == 0;
     let single_alpha = live_cfg[0xb] != 0;
-    if advanced.stepped {
+    let replay_tick = session.is_stage_replay_playing();
+    if advanced.stepped || replay_tick {
         resources.tick_particles(
             session,
             particles_enabled,
@@ -6158,6 +7089,11 @@ fn advance_game_frame<C: HostClock>(
             &camera.trig,
         );
         resources.tick_lamps(session, &mut camera.rng);
+        if live_cfg[0x26] & 1 != 0
+            && let Some(damage) = session.car_damage()
+        {
+            resources.sync_gpu_car_with_jelly(damage, Some((session.sim_ticks(), &camera.trig)));
+        }
     }
     // The render's compositor step: the screen fade's black quad
     // (`FUN_00423170`), or state 0xb's display shutdown.
@@ -6165,7 +7101,7 @@ fn advance_game_frame<C: HostClock>(
     let quad_under_hud =
         matches!(advanced.route, Some(RenderRoute::StageWorld(_))) && session.results().is_none();
     let reset_fade = session.car().four_wheel.reset.fade_428;
-    if !advanced.stepped || session.state().id() != 5 {
+    if !(replay_tick || (advanced.stepped && session.state().id() == 5)) {
         camera.prev_tick_pose = None;
         camera.subtick_snapshot = None;
     }
@@ -6286,7 +7222,7 @@ fn advance_game_frame<C: HostClock>(
             }
             _ => (curr_camera_world, curr_car_world, car),
         };
-        if advanced.stepped && session.state().id() == 5 {
+        if (advanced.stepped && session.state().id() == 5) || replay_tick {
             camera.prev_tick_pose = Some((curr_camera_world, curr_car_world, car));
         }
         let use_subtick = camera.subtick_enabled
@@ -6314,12 +7250,30 @@ fn advance_game_frame<C: HostClock>(
                 hud_input,
                 checkpoint_hud: checkpoint_hud.clone(),
                 hud_countdown: session.hud_countdown(),
+                pacenote_arrows: if (config.image[0x10] & 0x04) != 0 {
+                    session.pacenote_arrow_sprites()
+                } else {
+                    Vec::new()
+                },
+                lens_flare_enabled: (config.image[0x10] & 0x40) != 0,
+                twinkle_phase: session.sim_ticks(),
+                display_mode: cmr_core::race_hud_plan::GameDisplayMode::from_config_byte(
+                    config.image[0x10],
+                ),
+                use_classic_dial: !session.event().globals.school_d3ca88
+                    && cmr_core::race_hud_plan::uses_classic_analog_dial(
+                        session.event().cfg.car_0b6,
+                    ),
                 show_hud,
+                ghost_pose: session.ghost_pose_at_current_tick(),
             }));
         } else {
             camera.subtick_snapshot = None;
         }
-        let alpha_q16 = if use_subtick { 0x5555 } else { 0x1_0000 };
+        // When sub-tick interpolation is active, the sim tick frame (`t = 0 ms`)
+        // starts at `alpha_q16 = 0` (`prev`) so sub-ticks advance uniformly from
+        // `0x0000` to `0x1_0000` across the 40 ms period with no 25 Hz jump.
+        let alpha_q16 = if use_subtick { 0 } else { 0x1_0000 };
         let mut camera_world = cmr_core::wheel_animation::interpolate_matrix_435400(
             &prev_camera_world,
             &curr_camera_world,
@@ -6373,6 +7327,9 @@ fn advance_game_frame<C: HostClock>(
             camera.interior(),
             true,
         );
+        if advanced.stepped || replay_tick {
+            resources.tick_precipitation(&camera_world, &mut camera.rng, &camera.trig);
+        }
         resources.plan_particles(session, &camera_world, camera.interior(), single_alpha);
         resources.plan_lamps(
             session,
@@ -6386,6 +7343,17 @@ fn advance_game_frame<C: HostClock>(
         let world = resources
             .compose_with_posed_car(&camera_world, Some(&car_world), &wheels)
             .map(|rendered| rendered.frame)?;
+        let world = resources.composite_sky_overlay(
+            world,
+            &camera_world,
+            (config.image[0x10] & 0x40) != 0,
+            session.sim_ticks(),
+        );
+        let world = resources.composite_ghost_car(
+            world,
+            &camera_world,
+            session.ghost_pose_at_current_tick().as_ref(),
+        );
         // The HUD bar is queued after the quad and drawn over it unfaded.
         let world = match fade_step {
             FadeComposite::Quad(alpha) if quad_under_hud => world.under_black_quad(alpha),
@@ -6395,12 +7363,21 @@ fn advance_game_frame<C: HostClock>(
         if !show_hud {
             return Ok(world);
         }
+        let pacenote_arrows = if (config.image[0x10] & 0x04) != 0 {
+            session.pacenote_arrow_sprites()
+        } else {
+            Vec::new()
+        };
         compose_live_race_hud_with_countdown(
             resources,
             world,
             hud_input,
             Some(&checkpoint_hud),
             session.hud_countdown(),
+            &pacenote_arrows,
+            cmr_core::race_hud_plan::GameDisplayMode::from_config_byte(config.image[0x10]),
+            !session.event().globals.school_d3ca88
+                && cmr_core::race_hud_plan::uses_classic_analog_dial(session.event().cfg.car_0b6),
         )
     })?;
     // The results director's cues: `FUN_00467ef0(0, 0, 1)` (FORWARD) on a
@@ -6554,9 +7531,92 @@ fn advance_game_frame<C: HostClock>(
         } else {
             Vec::new()
         },
+        rumble_low_high_q16: if advanced.stepped {
+            Some(compute_gamepad_rumble(session, &mut camera.ffb, true))
+        } else {
+            None
+        },
     })
 }
 
+/// Edge-triggered State-8 replay controls (`FUN_0046c7d0` / `FUN_0046ca70`):
+/// - `P` (`0x50`): toggle replay pause
+/// - `[` (`0xdb`): rewind 2 seconds (`-50` ticks via nearest keyframe)
+/// - `]` (`0xdd`): fast-forward 2 seconds (`+50` ticks via nearest keyframe)
+/// - `Home` (`0x24`): restart replay from tick 0
+fn apply_state_8_replay_keys(
+    session: &mut GameplaySession,
+    keys: &cmr_platform_sdl3::KeyboardVkState,
+    prev_mask: &mut u8,
+) {
+    if session.state().id() != 8 || session.stage_replay_recorded_ticks() == 0 {
+        *prev_mask = 0;
+        return;
+    }
+    const VK_P: u8 = 0x50;
+    const VK_OEM_4: u8 = 0xdb; // '['
+    const VK_OEM_6: u8 = 0xdd; // ']'
+    const VK_HOME: u8 = 0x24;
+    let cur_mask = u8::from(keys.is_keyboard_down(VK_P))
+        | (u8::from(keys.is_keyboard_down(VK_OEM_4)) << 1)
+        | (u8::from(keys.is_keyboard_down(VK_OEM_6)) << 2)
+        | (u8::from(keys.is_keyboard_down(VK_HOME)) << 3);
+    let rising = cur_mask & !*prev_mask;
+    *prev_mask = cur_mask;
+    if rising & 1 != 0 {
+        session.set_stage_replay_paused(!session.is_stage_replay_paused());
+    }
+    if rising & 2 != 0 {
+        let target = session.stage_replay_tick().saturating_sub(50);
+        let _ = session.seek_stage_replay(target);
+    }
+    if rising & 4 != 0 {
+        let target = session.stage_replay_tick().saturating_add(50);
+        let _ = session.seek_stage_replay(target);
+    }
+    if rising & 8 != 0 {
+        let _ = session.seek_stage_replay(0);
+    }
+}
+
+fn compute_gamepad_rumble(
+    session: &GameplaySession,
+    ffb: &mut cmr_core::force_feedback::FfbRumbleMixer,
+    enabled: bool,
+) -> (u16, u16) {
+    let active = enabled && session.state().id() == 5;
+    if !active {
+        return ffb.tick(false, 0, false, 0, false);
+    }
+    for impact in session.last_static_impacts() {
+        let mag = (impact.severity.abs() >> 2).min(cmr_core::force_feedback::GAME_MAGNITUDE_MAX);
+        ffb.push_collision_impact(mag, false);
+    }
+    if session.last_tumble_impact().is_some() {
+        ffb.push_collision_impact(0xC000, true);
+    }
+    let mut speed_q16 = 0i32;
+    let mut front_contact = false;
+    let mut max_slip = 0u32;
+    let mut rough_surface = false;
+    if let Some(words) = session.surface_sound_words() {
+        speed_q16 = words.speed_ec;
+        front_contact = words.contact[0] != 0 || words.contact[1] != 0;
+        if words.speed_ec > 0x1000 {
+            for w in 0..4 {
+                if words.contact[w] == 0 {
+                    continue;
+                }
+                let slip = words.longitudinal[w].unsigned_abs() + words.lateral[w].unsigned_abs();
+                max_slip = max_slip.max(slip);
+                if words.surfaces[w] > 3 {
+                    rough_surface = true;
+                }
+            }
+        }
+    }
+    ffb.tick(true, speed_q16, front_contact, max_slip, rough_surface)
+}
 /// Compose an in-race sub-tick interpolated frame (`FUN_004a7c90` ->
 /// `FUN_00439ee0` -> `FUN_00435400`) at `alpha_q16` (`0..=0x1_0000`) between
 /// the previous and current 25 Hz simulation ticks without advancing any
@@ -6637,6 +7697,13 @@ fn compose_subtick_frame(
         .compose_with_posed_car(&camera_world, Some(&car_world), &wheels)
         .ok()?
         .frame;
+    world = resources.composite_sky_overlay(
+        world,
+        &camera_world,
+        snap.lens_flare_enabled,
+        snap.twinkle_phase,
+    );
+    world = resources.composite_ghost_car(world, &camera_world, snap.ghost_pose.as_ref());
     if let FadeComposite::Quad(alpha) = snap.fade_step
         && snap.quad_under_hud
     {
@@ -6649,6 +7716,9 @@ fn compose_subtick_frame(
             snap.hud_input,
             Some(&snap.checkpoint_hud),
             snap.hud_countdown,
+            &snap.pacenote_arrows,
+            snap.display_mode,
+            snap.use_classic_dial,
         )
         .ok()?;
     }
@@ -6681,6 +7751,7 @@ struct GameFrameOutcome {
     speech_master: i32,
     /// Co-driver note words the trigger walk submitted this frame.
     codriver_calls: Vec<u32>,
+    rumble_low_high_q16: Option<(u16, u16)>,
 }
 
 /// Reviewed surface inputs owned by a game session.
@@ -7825,13 +8896,22 @@ impl EffectsAudio {
                 None => return,
             },
         };
-        // FUN_0048b680 runs when the camera driver sets a mode.
+        // FUN_0048b680 followed by FUN_0048d8e0 (`0x4341df`..`0x4341e6`) run
+        // whenever the camera driver sets a mode.
         if self.camera_mode != Some(camera_mode) {
             self.camera_mode = Some(camera_mode);
             set_surface_class(
                 &mut self.surface,
                 &mut *mixer,
                 SURFACE_CHANNEL_BASE,
+                0,
+                camera_mode,
+            );
+            cmr_core::wet_sound::set_wet_camera_mode(
+                &self.wet,
+                &mut *mixer,
+                banks.wet,
+                WET_CHANNEL,
                 0,
                 camera_mode,
             );
@@ -9549,6 +10629,119 @@ struct StageReloadContext<'a> {
     weather_tables: Option<&'a StageWeatherTables>,
 }
 
+/// Progressive State-4 loading-bar controller (`FUN_00421da0` -> `FUN_0044de20`
+/// / `DAT_0055c240` capped at `STAGE_LOADING_PROGRESS_CAP = 0x1a`).
+///
+/// Presents the target stage's `.LOA` loading screen immediately on entry into
+/// State 4 and steps [`cmr_core::load_interstitial::LoadProgress`] monotonically
+/// from `0` to `STAGE_LOADING_PROGRESS_CAP` (`0x1a`), running the blocking
+/// stage reload once the loading screen and bar are visibly on screen.
+struct StageLoadPump {
+    active: bool,
+    reloaded: bool,
+    progress: cmr_core::load_interstitial::LoadProgress,
+    preview_background: Option<SoftwarePresentedFrame>,
+}
+
+/// Action returned by [`StageLoadPump::step`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StageLoadPumpStep {
+    /// Not in State 4, or loading has already completed; advance the FSM normally.
+    PassThrough,
+    /// Present the State-4 loading interstitial at `progress_byte` (`0..=0x1a`).
+    Present(u8),
+    /// Run `reload_stage_for_event` now, then present the loading bar at `progress_byte`.
+    ReloadAndPresent(u8),
+}
+
+impl StageLoadPump {
+    const RELOAD_THRESHOLD: u8 = 18;
+    const STEP_INCREMENT: u8 = 3;
+
+    fn new() -> Self {
+        Self {
+            active: false,
+            reloaded: false,
+            progress: cmr_core::load_interstitial::LoadProgress::new(STAGE_LOADING_PROGRESS_CAP),
+            preview_background: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.active = false;
+        self.reloaded = false;
+        self.progress = cmr_core::load_interstitial::LoadProgress::new(STAGE_LOADING_PROGRESS_CAP);
+        self.preview_background = None;
+    }
+
+    /// Advance one 25 Hz tick of the State-4 loading bar.
+    fn step(&mut self, state_id: u8) -> StageLoadPumpStep {
+        if state_id != 4 {
+            if self.active {
+                self.reset();
+            }
+            return StageLoadPumpStep::PassThrough;
+        }
+        if !self.active {
+            self.active = true;
+            self.reloaded = false;
+            self.progress =
+                cmr_core::load_interstitial::LoadProgress::new(STAGE_LOADING_PROGRESS_CAP);
+            return StageLoadPumpStep::Present(self.progress.byte());
+        }
+        if !self.reloaded {
+            for _ in 0..Self::STEP_INCREMENT {
+                if self.progress.byte() >= Self::RELOAD_THRESHOLD {
+                    break;
+                }
+                self.progress.advance();
+            }
+            if self.progress.byte() >= Self::RELOAD_THRESHOLD {
+                self.reloaded = true;
+                self.progress
+                    .set(STAGE_LOADING_PROGRESS_CAP.saturating_sub(3));
+                return StageLoadPumpStep::ReloadAndPresent(self.progress.byte());
+            }
+            return StageLoadPumpStep::Present(self.progress.byte());
+        }
+        if !self.progress.is_complete() {
+            for _ in 0..Self::STEP_INCREMENT {
+                self.progress.advance();
+            }
+            return StageLoadPumpStep::Present(self.progress.byte());
+        }
+        self.reset();
+        StageLoadPumpStep::PassThrough
+    }
+
+    fn load_preview_background(
+        &mut self,
+        event: &EventState,
+        game_root: Option<&Path>,
+        fallback: Option<&SoftwarePresentedFrame>,
+    ) {
+        if self.preview_background.is_some() {
+            return;
+        }
+        let target_bg = cmr_core::stage_path::stage_base(event)
+            .and_then(|base| game_root.and_then(|root| resolve_stage_dir(root, &base)))
+            .and_then(|(dir, name)| {
+                read_loading_background(&dir, &name, DecodeLimits::default())
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| parse_loading_background(&bytes).ok())
+            });
+        self.preview_background = target_bg.or_else(|| fallback.cloned());
+    }
+
+    fn background<'a>(
+        &'a self,
+        fallback: Option<&'a SoftwarePresentedFrame>,
+    ) -> Option<&'a SoftwarePresentedFrame> {
+        self.preview_background.as_ref().or(fallback)
+    }
+}
+
 /// The stage load of state 4's render handler `FUN_00421da0`: just before
 /// the race is armed, load the stage the event points at (`FUN_0044d4c0`)
 /// when it is not the loaded one, carrying the FSM over to the new stage's
@@ -9590,6 +10783,13 @@ fn reload_stage_for_event<'a>(
         session.set_moving_objects(objects);
     }
     session.set_moj_slots(resources.build_moj_slots(false));
+    if session.event().cfg.mode_166 & 3 == 2 {
+        let country = session.event().cfg.cursor_168 & 0xf;
+        let stage_idx = session.event().cfg.cursor_168 >> 4;
+        session.set_time_trial_ghost(config.load_time_trial_ghost(country, stage_idx));
+    } else {
+        session.set_time_trial_ghost(None);
+    }
     // The school's stage load (`FUN_004716b0`) and setup (`FUN_0046ee70`).
     if session.event().globals.school_d3ca88 {
         start_school_task(
@@ -9760,12 +10960,14 @@ fn reload_changed_stage<'a>(
         stage_crowd_points(resources),
         weather,
     );
-    // A fresh view; the shared `rand()` generator and sub-tick mode carry on.
+    // A fresh view; the shared `rand()` generator, sub-tick mode, and sticky input device carry on.
     let rng = camera.rng;
     let subtick_enabled = camera.subtick_enabled;
+    let active_input_is_gamepad = camera.active_input_is_gamepad;
     *camera = ViewHarness::new();
     camera.rng = rng;
     camera.subtick_enabled = subtick_enabled;
+    camera.active_input_is_gamepad = active_input_is_gamepad;
     if car != loaded.car {
         // The car loader `FUN_004872b0` registers the new car's waves.
         audio.engine = EngineAudio::open(context.runtime_data, car);
@@ -10479,6 +11681,7 @@ pub fn run_windowed_game_session(
     };
     let car_codes = open_car_codes(runtime_data);
     let mut results = RaceResults::open(runtime_data, language);
+    let mut load_pump = StageLoadPump::new();
     let reload = StageReloadContext {
         game_root: media_root
             .parent()
@@ -10545,6 +11748,7 @@ pub fn run_windowed_game_session(
                                     speech_master: pause.options.speech_master_4f6538,
                                     codriver_calls: Vec::new(),
                                     music_config: None,
+                                    rumble_low_high_q16: None,
                                 };
                             }
                         };
@@ -10554,36 +11758,103 @@ pub fn run_windowed_game_session(
                             f9: input.keys.is_down(0x78),
                             f10: input.keys.is_down(0x79),
                         };
-                        let frame = reload_stage_for_event(
+                        match load_pump.step(session.state().id()) {
+                            StageLoadPumpStep::Present(progress_byte) => {
+                                load_pump.load_preview_background(
+                                    session.event(),
+                                    reload.game_root.as_deref(),
+                                    resources.loading_background(),
+                                );
+                                let present = loading_interstitial_for_route(
+                                    Some(RenderRoute::LoadInterstitial),
+                                    load_pump.background(resources.loading_background()),
+                                    resources.loading_overlay.as_ref(),
+                                    progress_byte,
+                                )
+                                .ok()
+                                .flatten();
+                                return WindowedGameFrame {
+                                    present,
+                                    stopped: false,
+                                    music_active: false,
+                                    speech_active: false,
+                                    speech_reset: true,
+                                    speech_master: pause.options.speech_master_4f6538,
+                                    codriver_calls: Vec::new(),
+                                    music_config: Some(config.music_bytes()),
+                                    rumble_low_high_q16: None,
+                                };
+                            }
+                            StageLoadPumpStep::ReloadAndPresent(progress_byte) => {
+                                if let Err(error) = reload_stage_for_event(
+                                    &mut session,
+                                    &mut resources,
+                                    &mut progress,
+                                    &mut audio,
+                                    &mut camera,
+                                    &mut loaded_stage,
+                                    &reload,
+                                    &mut results,
+                                    &mut config,
+                                ) {
+                                    eprintln!(
+                                        "cmr-app: recoverable stage reload error ({error}); returning to front-end"
+                                    );
+                                    load_pump.reset();
+                                    *session.event_mut() = EventState::default();
+                                    config.returning = true;
+                                    root_interaction.resume_to_root(clock.millis());
+                                    return WindowedGameFrame {
+                                        present: Some(initial.clone()),
+                                        stopped: false,
+                                        music_active: true,
+                                        speech_active: false,
+                                        speech_reset: true,
+                                        speech_master: pause.options.speech_master_4f6538,
+                                        codriver_calls: Vec::new(),
+                                        music_config: Some(config.music_bytes()),
+                                        rumble_low_high_q16: None,
+                                    };
+                                }
+                                let present = loading_interstitial_for_route(
+                                    Some(RenderRoute::LoadInterstitial),
+                                    resources.loading_background(),
+                                    resources.loading_overlay.as_ref(),
+                                    progress_byte,
+                                )
+                                .ok()
+                                .flatten();
+                                return WindowedGameFrame {
+                                    present,
+                                    stopped: false,
+                                    music_active: false,
+                                    speech_active: false,
+                                    speech_reset: true,
+                                    speech_master: pause.options.speech_master_4f6538,
+                                    codriver_calls: Vec::new(),
+                                    music_config: Some(config.music_bytes()),
+                                    rumble_low_high_q16: None,
+                                };
+                            }
+                            StageLoadPumpStep::PassThrough => {}
+                        }
+                        let frame = advance_game_frame(
                             &mut session,
-                            &mut resources,
+                            &mut keyboard,
+                            &mut analog,
+                            &response,
+                            &mut root_interaction,
                             &mut progress,
-                            &mut audio,
+                            &clock,
+                            &mut resources,
                             &mut camera,
-                            &mut loaded_stage,
-                            &reload,
-                            &mut results,
+                            &mut damage_owner,
+                            &mut audio,
+                            &mut pause,
                             &mut config,
-                        )
-                        .and_then(|()| {
-                            advance_game_frame(
-                                &mut session,
-                                &mut keyboard,
-                                &mut analog,
-                                &response,
-                                &mut root_interaction,
-                                &mut progress,
-                                &clock,
-                                &mut resources,
-                                &mut camera,
-                                &mut damage_owner,
-                                &mut audio,
-                                &mut pause,
-                                &mut config,
-                                &mut results,
-                                input,
-                            )
-                        });
+                            &mut results,
+                            input,
+                        );
                         results.frame(&mut session, &progress, &mut config, &mut camera.rng);
                         match frame {
                             Ok(outcome) => {
@@ -10631,6 +11902,7 @@ pub fn run_windowed_game_session(
                                     speech_master: outcome.speech_master,
                                     codriver_calls: outcome.codriver_calls,
                                     music_config: Some(config.music_bytes()),
+                                    rumble_low_high_q16: outcome.rumble_low_high_q16,
                                 }
                             }
                             Err(error) => {
@@ -10644,6 +11916,7 @@ pub fn run_windowed_game_session(
                                     speech_master: 100,
                                     codriver_calls: Vec::new(),
                                     music_config: Some(config.music_bytes()),
+                                    rumble_low_high_q16: None,
                                 }
                             }
                         }
@@ -10684,40 +11957,107 @@ pub fn run_windowed_game_session(
                         speech_master: pause.options.speech_master_4f6538,
                         codriver_calls: Vec::new(),
                         music_config: None,
+                        rumble_low_high_q16: None,
                     };
                 }
             };
             session.set_results_input(results.poll_keys(input.keys));
-            let frame = reload_stage_for_event(
+            match load_pump.step(session.state().id()) {
+                StageLoadPumpStep::Present(progress_byte) => {
+                    load_pump.load_preview_background(
+                        session.event(),
+                        reload.game_root.as_deref(),
+                        resources.loading_background(),
+                    );
+                    let present = loading_interstitial_for_route(
+                        Some(RenderRoute::LoadInterstitial),
+                        load_pump.background(resources.loading_background()),
+                        resources.loading_overlay.as_ref(),
+                        progress_byte,
+                    )
+                    .ok()
+                    .flatten();
+                    return WindowedGameFrame {
+                        present,
+                        stopped: false,
+                        music_active: false,
+                        speech_active: false,
+                        speech_reset: true,
+                        speech_master: pause.options.speech_master_4f6538,
+                        codriver_calls: Vec::new(),
+                        music_config: Some(config.music_bytes()),
+                        rumble_low_high_q16: None,
+                    };
+                }
+                StageLoadPumpStep::ReloadAndPresent(progress_byte) => {
+                    if let Err(error) = reload_stage_for_event(
+                        &mut session,
+                        &mut resources,
+                        &mut progress,
+                        &mut audio,
+                        &mut camera,
+                        &mut loaded_stage,
+                        &reload,
+                        &mut results,
+                        &mut config,
+                    ) {
+                        eprintln!(
+                            "cmr-app: recoverable stage reload error ({error}); returning to front-end"
+                        );
+                        load_pump.reset();
+                        *session.event_mut() = EventState::default();
+                        config.returning = true;
+                        return WindowedGameFrame {
+                            present: Some(initial.clone()),
+                            stopped: false,
+                            music_active: true,
+                            speech_active: false,
+                            speech_reset: true,
+                            speech_master: pause.options.speech_master_4f6538,
+                            codriver_calls: Vec::new(),
+                            music_config: Some(config.music_bytes()),
+                            rumble_low_high_q16: None,
+                        };
+                    }
+                    let present = loading_interstitial_for_route(
+                        Some(RenderRoute::LoadInterstitial),
+                        resources.loading_background(),
+                        resources.loading_overlay.as_ref(),
+                        progress_byte,
+                    )
+                    .ok()
+                    .flatten();
+                    return WindowedGameFrame {
+                        present,
+                        stopped: false,
+                        music_active: false,
+                        speech_active: false,
+                        speech_reset: true,
+                        speech_master: pause.options.speech_master_4f6538,
+                        codriver_calls: Vec::new(),
+                        music_config: Some(config.music_bytes()),
+                        rumble_low_high_q16: None,
+                    };
+                }
+                StageLoadPumpStep::PassThrough => {}
+            }
+            let frame = advance_game_frame(
                 &mut session,
-                &mut resources,
+                &mut keyboard,
+                &mut analog,
+                &response,
+                &mut root_interaction,
                 &mut progress,
-                &mut audio,
+                &clock,
+                &mut resources,
                 &mut camera,
-                &mut loaded_stage,
-                &reload,
-                &mut results,
+                &mut damage_owner,
+                &mut audio,
+                &mut pause,
                 &mut config,
-            )
-            .and_then(|()| {
-                advance_game_frame(
-                    &mut session,
-                    &mut keyboard,
-                    &mut analog,
-                    &response,
-                    &mut root_interaction,
-                    &mut progress,
-                    &clock,
-                    &mut resources,
-                    &mut camera,
-                    &mut damage_owner,
-                    &mut audio,
-                    &mut pause,
-                    &mut config,
-                    &mut results,
-                    input,
-                )
-            });
+                &mut results,
+                input,
+            );
             results.frame(&mut session, &progress, &mut config, &mut camera.rng);
             match frame {
                 Ok(outcome) => WindowedGameFrame {
@@ -10732,6 +12072,7 @@ pub fn run_windowed_game_session(
                     speech_master: outcome.speech_master,
                     codriver_calls: outcome.codriver_calls,
                     music_config: Some(config.music_bytes()),
+                    rumble_low_high_q16: outcome.rumble_low_high_q16,
                 },
                 Err(error) => {
                     runtime_error = Some(error);
@@ -10744,6 +12085,7 @@ pub fn run_windowed_game_session(
                         speech_master: 100,
                         codriver_calls: Vec::new(),
                         music_config: Some(config.music_bytes()),
+                        rumble_low_high_q16: None,
                     }
                 }
             }
@@ -11343,6 +12685,45 @@ mod tests {
     #[test]
     fn idle_gamepad_does_not_mask_keyboard_driving_input() {
         assert!(!analog_driving_is_active(&GamepadDrivingState::new()));
+        assert!(!select_driving_input_mode(false, true, false, false));
+        assert!(!select_driving_input_mode(false, true, false, true));
+    }
+
+    #[test]
+    fn sticky_driving_input_mode_preserves_gamepad_through_neutral() {
+        // Active gamepad switches to gamepad mode.
+        assert!(select_driving_input_mode(false, true, true, false));
+        // Neutral stick/triggers stay in gamepad mode so steer_analog does not flip mid-corner.
+        assert!(select_driving_input_mode(true, true, false, false));
+        // Pressing a keyboard driving key switches back to keyboard mode.
+        assert!(!select_driving_input_mode(true, true, false, true));
+        // Disconnecting the gamepad falls back to keyboard mode.
+        assert!(!select_driving_input_mode(true, false, false, false));
+    }
+
+    #[test]
+    fn stage_load_pump_advances_progress_monotonically_from_zero_to_cap() {
+        let mut pump = StageLoadPump::new();
+        assert_eq!(pump.step(2), StageLoadPumpStep::PassThrough);
+        let mut seen = Vec::new();
+        let mut reloads = 0usize;
+        loop {
+            match pump.step(4) {
+                StageLoadPumpStep::Present(byte) => seen.push(byte),
+                StageLoadPumpStep::ReloadAndPresent(byte) => {
+                    reloads += 1;
+                    seen.push(byte);
+                }
+                StageLoadPumpStep::PassThrough => break,
+            }
+        }
+        assert_eq!(reloads, 1, "stage reload must fire exactly once mid-load");
+        assert_eq!(seen.first().copied(), Some(0));
+        assert_eq!(seen.last().copied(), Some(STAGE_LOADING_PROGRESS_CAP));
+        assert!(
+            seen.windows(2).all(|w| w[0] < w[1]),
+            "progress bar must advance strictly monotonically: {seen:?}"
+        );
     }
 
     #[test]
