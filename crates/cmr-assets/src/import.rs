@@ -330,4 +330,25 @@ mod tests {
         let error = import_source(&source, &output, &reviewed(&profile)).unwrap_err();
         assert!(matches!(error, ImportError::InvalidOutput(path) if path == output));
     }
+
+    #[test]
+    fn imports_sold_out_source_without_copying_help_extras() {
+        let base = TestDirectory::new();
+        let (source, mut profile) = fixture(&base);
+        profile.roots.push("ini".to_owned());
+        fs::create_dir_all(source.join("ini/English")).unwrap();
+        fs::write(source.join("ini/English/text.dat"), b"menu").unwrap();
+        fs::write(source.join("ini/English/ReadMe.hlp"), b"sold-out-help").unwrap();
+        profile.files.push(asset("ini/English/text.dat", b"menu"));
+        profile.files.sort_by(|a, b| a.path.cmp(&b.path));
+
+        let output = base.0.join("runtime-data");
+        let summary = import_source(&source, &output, &reviewed(&profile)).unwrap();
+        assert_eq!(summary.files, 2);
+        assert_eq!(
+            fs::read(output.join("ini/English/text.dat")).unwrap(),
+            b"menu"
+        );
+        assert!(!output.join("ini/English/ReadMe.hlp").exists());
+    }
 }
