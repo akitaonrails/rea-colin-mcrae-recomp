@@ -503,12 +503,22 @@ pub fn populate_compiled_four_wheel_constants(
     wheel.angular.momentum.moment_scale = Fixed16::from_raw(constants.state_word_48);
     let [x, y, z] = constants.inertia_50_54_58.map(Fixed16::from_raw);
     wheel.angular.momentum.inertia_scale = Vec3::new(x, y, z);
+    let [rate_150, rate_174, rate_17c, rate_188] =
+        crate::vehicle_dynamics::scale_contact_response_words(
+            [
+                Fixed16::from_raw(constants.control_word_150),
+                Fixed16::from_raw(constants.control_word_174),
+                Fixed16::from_raw(constants.control_word_17c),
+                Fixed16::from_raw(constants.control_word_188),
+            ],
+            SOLVER_GLOBAL_CONSTANTS.time_step,
+        );
     wheel.pedal_response = PedalResponseParams {
         throttle_max_148: constants.control_word_148,
-        throttle_rate_150: constants.control_word_150,
+        throttle_rate_150: rate_150.raw(),
         brake_max_16c: constants.control_word_16c,
-        brake_rate_174: constants.control_word_174,
-        handbrake_rate_17c: constants.control_word_17c,
+        brake_rate_174: rate_174.raw(),
+        handbrake_rate_17c: rate_17c.raw(),
         handbrake_max_184: constants.control_word_184,
     };
     wheel.driven_smoothing.mode_408 = constants.control_word_408;
@@ -518,7 +528,7 @@ pub fn populate_compiled_four_wheel_constants(
     wheel.driven_smoothing.scalars.response_160 = constants.control_word_160;
     // The steering slew multiplies its rate by `DAT_004eac6c`.
     wheel.steering.time_step = SOLVER_GLOBAL_CONSTANTS.time_step.raw();
-    wheel.steering.centering_188 = constants.control_word_188;
+    wheel.steering.centering_188 = rate_188.raw();
     wheel.steering.max_angle_3e4 = constants.control_u16_3e4 as i16;
     wheel.steering.flags_440 = constants.control_byte_440;
     wheel.engine_smoothing.redline_15c = constants.control_word_15c;
@@ -640,6 +650,8 @@ pub struct FourWheelState {
     pub upright_404: bool,
     /// Resting flag at `state+0x700`, written by the integrator each tick.
     pub resting_700: bool,
+    /// Rev-limiter engine bounce & Node-5 shake counter (`car +0x74c`, `0x408eca..0x408f4c`).
+    pub limiter_shake_74c: i8,
     /// The basis the mechanics driver copies to `+0x27c` at the start of the
     /// tick; the ground pass restores it for a resting, aligned car.
     pub start_basis_27c: [Vec3; 3],
@@ -1091,6 +1103,7 @@ impl CarState {
                 gearbox: GearboxState::ZERO,
                 upright_404: false,
                 resting_700: false,
+                limiter_shake_74c: 0,
                 start_basis_27c: [Vec3::ZERO; 3],
                 wheel_terms: WheelSurfaceTerms {
                     term_278: [0; 4],
@@ -1245,6 +1258,7 @@ impl CarState {
         };
         wheel.upright_404 = c_i32(0x404) != 0;
         wheel.resting_700 = p_i32(0x700) != 0;
+        wheel.limiter_shake_74c = phys[0x74c] as i8;
         wheel.start_basis_27c = [p_vec3(0x27c), p_vec3(0x288), p_vec3(0x294)];
         wheel.wheel_terms = WheelSurfaceTerms {
             term_278: std::array::from_fn(|w| c_i32(0x278 + w * 4)),
@@ -2602,6 +2616,10 @@ impl RaceState {
                         scale_52c: scale_52c.raw(),
                         upright_404: self.car.four_wheel.upright_404,
                         resting_700: self.car.four_wheel.resting_700,
+                        gear_kick_74c: self.car.four_wheel.limiter_shake_74c,
+                        gear_active: first[0].gear_ratio != 0,
+                        time_step_4eac6c: 0x1_000b,
+                        trig: Some(&self.trig),
                         constants: wheel.suspension,
                     },
                 );
@@ -3047,6 +3065,14 @@ impl RaceState {
                 ..wheel.engine_smoothing
             });
             self.car.four_wheel.engine_speed_2e8 = engine.speed_2e8;
+        }
+        if compiled_live_path && driven_smoothing.scalars.redline_15c > 0 {
+            crate::drivetrain::step_rev_limiter_bounce_408eca(
+                &mut self.car.four_wheel.engine_2e0,
+                &mut self.car.four_wheel.engine_speed_2e8,
+                driven_smoothing.scalars.redline_15c,
+                &mut self.car.four_wheel.limiter_shake_74c,
+            );
         }
         self.finish_mechanics_tick();
         sample.car = self.car;

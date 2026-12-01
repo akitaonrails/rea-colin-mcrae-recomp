@@ -162,7 +162,7 @@ pub struct SuspensionConstants {
 
 /// What `FUN_00416760` reads during the live force pass (`0x407f59`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BodyRollInput {
+pub struct BodyRollInput<'a> {
     pub velocity_d4: Vec3,
     pub prior_velocity_e0: Vec3,
     pub start_basis_27c: [Vec3; 3],
@@ -173,14 +173,22 @@ pub struct BodyRollInput {
     pub scale_52c: i32,
     pub upright_404: bool,
     pub resting_700: bool,
+    /// `car +0x74c` rev-limiter/torque roll-shake counter (`0x417aca..0x417b18`).
+    pub gear_kick_74c: i8,
+    /// `ctl +0x1d0 + gear*4 != 0` (`0x417adc..0x417aea`: non-neutral gear).
+    pub gear_active: bool,
+    /// `DAT_004eac6c` timestep factor (`0x416a70` / `0x417388`: `0x1_000b` at 25 Hz after `FUN_00415cc0(0x19_0000)`).
+    pub time_step_4eac6c: i32,
+    /// 4096-entry Q16.16 sine table (`0x82d380`) for `0x417b24..0x417ca7` Z-axis roll kick.
+    pub trig: Option<&'a [i32]>,
     pub constants: SuspensionConstants,
 }
 
 /// `FUN_00416760` (`0x416760..0x417ce7`): steps the dynamic body roll/pitch/heave
 /// vector `ctl +0x88..+0x90`, computes the four corner roll displacements
-/// `ctl +0xc8..+0xd4`, and updates `car +0x654..+0x660` (`wheel_load_654`) via
-/// `FUN_00417cf0`.
-pub fn step_body_roll_416760(state: &mut WheelAnimationState, input: &BodyRollInput) {
+/// `ctl +0xc8..+0xd4`, updates Node-5 visual roll/heave/limiter-twist, and
+/// updates `car +0x654..+0x660` (`wheel_load_654`) via `FUN_00417cf0`.
+pub fn step_body_roll_416760(state: &mut WheelAnimationState, input: &BodyRollInput<'_>) {
     let ctl = input.constants;
     let r0 = raw(input.start_basis_27c[0]);
     let r1 = raw(input.start_basis_27c[1]);
@@ -250,7 +258,7 @@ pub fn step_body_roll_416760(state: &mut WheelAnimationState, input: &BodyRollIn
         local_delta[1].wrapping_add(damping_vec[1]),
         local_delta[2].wrapping_add(damping_vec[2]),
     ];
-    let dt_scale = q(0xa3d, 0x1_3333);
+    let dt_scale = q(input.time_step_4eac6c, 0x1_3333);
     let mut step = [
         q(raw_step[0], dt_scale),
         q(raw_step[1], dt_scale),
@@ -379,6 +387,21 @@ pub fn step_body_roll_416760(state: &mut WheelAnimationState, input: &BodyRollIn
         q(state.visual_roll_state_130[1], ctl.heave_scale_e4),
         ctl.heave_limit_dc,
     );
+
+    // `0x417ac5..0x417ca7`: rev-limiter / engine-torque longitudinal Z-axis shake
+    // (`car +0x74c`) rotated onto `[ctl +0x00]` (`visual_roll_rows`).
+    if input.gear_kick_74c != 0
+        && input.gear_active
+        && let Some(trig) = input.trig
+    {
+        let raw_angle = q(i32::from(input.gear_kick_74c) << 16, 0x3333);
+        let bam = ftol(f64::from(raw_angle) * ANGLE_SCALE);
+        if let Some(rot) = axis_angle_matrix(vec([0, 0, 0x1_0000]), bam, trig) {
+            for row in &mut state.visual_roll_rows {
+                *row = raw(normalize(transform_by_matrix(vec(*row), &rot)));
+            }
+        }
+    }
 
     state.wheel_load_654 = compute_wheel_loads_417cf0(
         input.mass_48,
@@ -1284,6 +1307,10 @@ mod tests {
             scale_52c: 0x011b_7000,
             upright_404: true,
             resting_700: false,
+            gear_kick_74c: 0,
+            gear_active: false,
+            time_step_4eac6c: 0x1_000b,
+            trig: None,
             constants,
         };
         step_body_roll_416760(&mut state, &input);
