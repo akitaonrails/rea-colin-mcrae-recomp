@@ -451,6 +451,7 @@ Live force-pass body roll, geometric lane postprocessing, GPU car-shadow depth m
 Second-wheel static/sliding friction candidate selection, mechanics loop ordering, and co-driver speech state boundaries reconstructed `0x40f5e0..0x40f5e8` in `drivetrain::select_second_wheel_candidate` (`select_signed_force_candidate(transition_length, alternate, transition)`, keeping proportional `normalization.length` while `<= alternate` static friction `gain_35c` and replacing with `transition` sliding friction `gain_36c` only when `> alternate`), `FUN_00407270` `upshift_hint_420` seeding (`0x4072b4`), `FUN_00407690` Loop-1 start-of-tick `advance_residual_enable` and Loop-7-before-Loop-8 `apply_angular_orientation_pipeline` ordering, `second.residual_flag_147a` and `second.correction_gate` live wiring, `gearbox.drive_ratios` damage sync, and `FUN_00444450`/`FUN_004440f0`/`FUN_0047eba0` co-driver speech gating (`speech_active`, `speech_reset`, `speech_master_4f6538` scaling) across Pause, Stage Results, Restart, and Quit boundaries.
 Car body Node-5 bump-shake/roll/heave animation and 75 Hz sub-tick render interpolation reconstructed the second half of `FUN_00416760` (`0x4171ee..0x417ca7` — `visual_roll_state_130` with `2x` lateral impulse, `visual_roll_rows`, and suspension heave `visual_heave_y`), `FUN_00415df0` (`0x415df0..0x416754` — lagged visual chassis follower `visual_chassis_basis`, `roll_corners_94` + `visual_heave_y` ground-clearance corner lift `visual_chassis_lift_y`, and relative projection of `[car + 0x04]`), C3D **Node 5 (`BODY_NODE_ID = 5`, `[car + 0x04]`)** local-transform posing in `WheelRig`, and `FUN_004a7c90`/`FUN_00439ee0`/`FUN_00435400` sub-tick pose interpolation (`interpolate_matrix_435400`, `interpolate_wheel_animation_state`, `ViewHarness::compose_subtick_frame`, and `run_windowed_game_session_with_subticks` rendering 3 sub-ticks per `40 ms` simulation step at `alpha_q16 = 0x5555, 0xaaaa, 0x10000`).
 Full `Rally.exe` (`0x401000..0x4e5b00`, `2,168` procedures / `1,413` core game functions) 1:1 preservation audit completed in `docs/PRESERVATION_AUDIT.md`, reconstructing post-trigger world-corner probe rebuild (`0x43b342: call 0x418120(car0 + 0xfc)` in `RaceState::run_trigger_walk`) and sub-tick dynamic `.obj` (`FUN_00436b90`/`FUN_00438ad0`/`FUN_00430480` in `MovingObjects::node_locals_interpolated`) + `.moj` (`FUN_0045c9c0` in `GameplaySession::moving_object_node_locals_interpolated`) scene-graph interpolation across sub-ticks.
+Live 25 Hz Unicorn x86 differential lockstep verification against `Rally.exe` (`scripts/unicorn_oracle.py`, `crates/cmr-core/tests/unicorn_differential_oracle.rs`, `scripts/check-no-drift.py`) resolved the 25x body-roll timestep bug (`DAT_004eac6c = 0x1000b`), reconstructed rev-limiter RPM bounce (`0x408eca..0x408f4c`) and Node-5 roll shake (`0x417ac5..0x417ca7`), Mode-3 3D driver-seat cockpit interiors across all 14 cars (`FUN_004447d0`, `FUN_00445390`, `FUN_00445f70`, `FUN_004469c0`, `FUN_00447cf0` over `Interiors/*.C3D`), `FUN_00439ee0` car-scale/hovercraft/narrow-snow-tyre modifiers, true 16-bit `RGB565` translucent software blending (`cmr-video::software_stage_scene`), State-4 loading bar, State-5/8 live RLE replay & `116,574`-byte `.SSR` persistence (`FUN_0046de00`), Time-Trial `.cmrg` ghost recording/rendering, pacenote corner arrows, rain/snow/lightning, sky sun/flare/moon/stars, classic Group-B analog dial, collision sparks, car mud/dust, Jelly-Car cheat, `SoftwareAviBackend` (`CRAM`/`msvc`), `SDL_Haptic` + gamepad rumble (`FfbRumbleMixer`), and 2-player split-screen with `FUN_00442740` car-vs-car OBB collision (`docs/function-map.json`: `2,018` `.text` procedures, `0` partial, `0` unwired).
 
 ## Update rules
 
@@ -461,14 +462,14 @@ watched with `tail`; recompute its counters from the checklist instead of
 estimating them.
 
 <!-- PROGRESS-TAIL-BEGIN -->
-updated_utc=2026-11-01T16:45:00Z
-milestone=complete-1-to-1-preservation-audit-and-subtick-object-interpolation
+updated_utc=2026-12-01T19:25:00Z
+milestone=unicorn-25hz-lockstep-oracle-3d-cockpit-rgb565-and-category-bc-closure
 completed=119
 partial=0
 not_started=0
 blocked=0
 total=119
-current_focus=complete-119-of-119-verified-playable-reconstruction
-next_exit_gate=none-all-119-decomp-map-items-complete
+current_focus=complete-119-of-119-unicorn-verified-1to1-preservation
+next_exit_gate=none-all-119-decomp-map-items-and-unicorn-oracle-complete
 auxiliary_reference=psx-p0-complete-p1-static-map-partial-p2-replay-cursor-resolved
 <!-- PROGRESS-TAIL-END -->
