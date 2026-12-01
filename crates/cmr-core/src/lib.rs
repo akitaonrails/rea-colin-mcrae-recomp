@@ -55,6 +55,7 @@ pub mod championship_setup;
 pub mod championship_setup_frame;
 pub mod championship_setup_visual;
 pub mod championship_terminal_frame;
+pub mod cockpit_interior;
 pub mod collision;
 pub mod compiled_car_initializer;
 pub mod config;

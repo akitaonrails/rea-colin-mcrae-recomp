@@ -32,28 +32,38 @@ This repository pursues two complementary goals across two official branches
 
 ## Highlights & Current Status
 
-- **Complete Single-Player 1:1 Reconstruction (`docs/DECOMP_MAP.md` & `docs/function-map.json`)**:
+- **Complete 1:1 Reconstruction & 25 Hz Unicorn Lockstep Oracle (`docs/DECOMP_MAP.md` & `docs/function-map.json`)**:
   All **119 / 119** tracked reconstruction items are complete, backed by a
   deterministic `Rally.exe` `.text` function completeness map covering all
-  **2,018** procedures (`verified_1to1=54`, `wired_live=690`, **`0` `partial`
-  gaps** across single-player gameplay) and **more than 3,000 source-owned
-  automated tests**. *(Legacy 2-player split-screen and DirectPlay LAN
-  multiplayer remain intentionally out of scope for the single-player baseline.)*
-- **Full Single-Player Gameplay, Weather, Replays & Effects**:
-  Includes progressive stage-loading progress bars, live looping post-stage
-  replays with mid-stage seek keyframes and interactive pause/seek controls,
-  Time-Trial translucent `.c3d` ghost car recording/persistence/playback,
-  in-race pacenote corner arrows, modern and classic analog dial HUDs with
-  `GAME DISPLAYS` (`OFF` / `MINIMAL` / `FULL`) modes, falling rain/snow,
-  storm lightning, sun/lens-flare/moon/stars sky overlays, 3D collision sparks,
-  progressive car-body mud/dust accumulation, cockpit-vs-exterior interior rain
-  audio, decaying force-feedback dual-motor rumble, and Jelly-Car cheat wobble.
-- **Native Hardware & Software Rendering**:
+  **2,018** procedures (`verified_1to1=61`, `wired_live=694`, **`0` `partial`
+  and `0` `implemented_unwired` gaps**), a live **25 Hz Unicorn x86
+  differential lockstep oracle** (`scripts/unicorn_oracle.py`) verifying 0-LSB
+  Q16.16 physics parity against `Rally.exe` across 600 closed-loop ticks, and
+  **more than 3,000 source-owned automated tests**. *(Legacy DirectPlay LAN
+  multiplayer discovery remains intentionally out of scope.)*
+- **Full Gameplay, 3D Cockpit Interiors, Weather, Replays, 2P Split-Screen & Effects**:
+  Includes Mode-3 **3D driver-seat cockpit interiors** (`Interiors/*.C3D` across
+  all 14 cars with animated steering wheel, RHD/LHD driver arms, gear-shift &
+  handbrake reach, and 30-step wet-weather windshield wipers), progressive
+  stage-loading bars, live looping post-stage replays with mid-stage seek
+  keyframes, interactive pause/seek controls, and `116,574`-byte `.SSR` stage
+  replay auto-saving, Time-Trial translucent `.c3d` ghost car recording/playback,
+  local **2-player split-screen** (`F2` in-race toggle + `FUN_00442740`
+  car-vs-car OBB collision), in-race pacenote corner arrows, modern and classic
+  analog dial HUDs with `GAME DISPLAYS` (`OFF` / `MINIMAL` / `FULL`) modes,
+  falling rain/snow, storm lightning, sun/lens-flare/moon/stars sky overlays,
+  3D collision sparks, progressive car-body mud/dust accumulation,
+  cockpit-vs-exterior interior rain audio, decaying force-feedback routed to
+  both SDL3 dual-motor gamepad rumble and `SDL_Haptic` USB wheels/joysticks,
+  pure-Rust `CRAM`/`msvc` `.avi` video decoding (`SoftwareAviBackend`), and
+  hovercraft / car-scale / narrow-snow-tyre / Jelly-Car modes.
+- **Native Hardware & 16-bit RGB565 Software Rendering**:
   Supports hardware-accelerated rendering via `wgpu` (`--renderer auto` or
   `--renderer gpu`) alongside a pure-Rust software C3D rasterizer
-  (`--renderer software`) that reproduces the original 8-bit paletted lighting,
-  distance fog, horizon sky, Y-billboarded trackside foliage, planar car
-  shadows, and night headlight pools. Automatic mode enumerates the native
+  (`--renderer software`) that reproduces both the canonical 8-bit indexed
+  plane and true **16-bit `RGB565` (`R5G6B5`)** per-texture paletted colour and
+  translucent blending, distance fog, horizon sky, Y-billboarded trackside
+  foliage, planar car shadows, and night headlight pools. Automatic mode enumerates the native
   Vulkan/Direct3D 12/OpenGL options, checks each adapter's required texture
   capabilities, and tries compatible GPUs in a stable order before falling
   back to software. Window sizing uses the active display's SDL-reported DPI

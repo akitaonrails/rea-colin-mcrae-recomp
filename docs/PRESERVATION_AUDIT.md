@@ -82,11 +82,11 @@ During the physics, handling, and animation verification passes, we discovered f
 | # | Binary Address & Instruction | Target Routine & Role | Live Rust Status (`GameplaySession` / `cmr-app`) | Classification |
 | ---: | --- | --- | --- | --- |
 | 1 | `0x43b02a..0x43b051: call 0x41a7a0` | Copies 3 car0 node matrices when `DAT_00551af8 != 0` | `prev_tick_pose` captured before `session.advance()` | **Category A** |
-| 2 | `0x43b06a: call 0x46d8f0` | Replay per-tick input recording | Offline `vertical_path.rs` only | **Category C** |
-| 3 | `0x43b06f: call 0x46dd50` | Replay per-tick input playback (`-> FUN_0046dc20`) | `step_active_school_replay` runs on school demo states | **Category B** |
+| 2 | `0x43b06a: call 0x46d8f0` | Replay per-tick input recording & `.SSR` export | `StageReplayRecorder` + `export_stage_replay_ssr_bytes` (`FUN_0046de00`) | **Category A** |
+| 3 | `0x43b06f: call 0x46dd50` | Replay per-tick input playback (`-> FUN_0046dc20`) | `step_active_stage_replay` (State 8) + `step_active_school_replay` (States 7/9) | **Category A** |
 | 4 | `0x43b0d1: call 0x443da0(car)` | Pre-race start sequence countdown gate | `start_sequence_pre_drive` / `start_sequence_after_drive` | **Category A** |
 | 5 | `0x43b0e9: call 0x41b270(ctl, car, idx)` | Steering, throttle, brake ramp & lateral velocity prep | `step_with_all_four_wheels` (`four_wheel_step.rs`) | **Category A** |
-| 6 | `0x43b126..0x43b148: call 0x41b110` | 2-player control preparation | Single-player only | **Category C** |
+| 6 | `0x43b126..0x43b148: call 0x41b110` | 2-player control preparation | `ViewHarness::keyboard_p2` -> `GameplaySession::set_p2_controls` | **Category A** |
 | 7 | `0x43b183..0x43b21c` (inline) | Snapshots car/chassis/body/wheel state into prev sub-tick buffers | `prev_tick_pose` snapshot in `advance_game_frame` | **Category A** |
 | 8 | `0x43b232: call 0x436b90` | Snapshots dynamic `.obj` matrices before physics | `MovingObjects::update` snapshots `prev_locals` | **Category A** |
 | 9 | `0x43b256: call 0x407690(ctl, car, order, n)` | Per-car physics, drivetrain, body roll (`0x416760`), tyre loads (`0x417cf0`), forces (`0x4095e0`), integration (`0x409b40`) | `four_wheel_drive` -> `step_with_all_four_wheels` | **Category A** |
@@ -95,7 +95,7 @@ During the physics, handling, and animation verification passes, we discovered f
 | 12 | `0x43b29e: call 0x417f60(car0)` | Rebuilds car0 OBB/hull axes & corners before static collision | Top of `resolve_static_collision_after_step` | **Category A** |
 | 13 | `0x43b2bd: call 0x43d5d0(car0)` | Static scenery collision (`FUN_0043d5d0`) | `resolve_static_collision_after_step` | **Category A** |
 | 14 | `0x43b2c7: call 0x43f790(car0)` | Dynamic `.obj` moving-object collision (`FUN_0043f790`) | `resolve_moving_object_collision_after_step` | **Category A** |
-| 15 | `0x43b2fa..0x43b316: call 0x442740` | Car-vs-car OBB collision (`FUN_00442740`) | Reconstructed in `car_vs_car_collision.rs` (`RaceState`) | **Category B/C** |
+| 15 | `0x43b2fa..0x43b316: call 0x442740` | Car-vs-car OBB collision (`FUN_00442740`) | `resolve_car_vs_car_collision_442740` wired live in `GameplaySession` & `cmr-app` | **Category A** |
 | 16 | `0x43b327: call 0x403a00(car0, 0)` | `.dat` trigger volume walk & barrier walls (`FUN_00403a00`) | `four_wheel_tail` -> `run_trigger_walk` | **Category A** |
 | 17 | `0x43b342: call 0x418120(car0 + 0xfc)` | Rebuilds car0 world corner probes (`+0xfc`) & copies to `+0x15c` after trigger/barrier impulse | `run_trigger_walk` rebuilds `ground.probes` & `trigger_prior_15c` after `walk_triggers` | **Category A** |
 | 18 | `0x43b381: call 0x450d40` | Dynamic `.obj` per-tick physics update | `objects.update` in `four_wheel_tail` | **Category A** |
@@ -105,42 +105,34 @@ During the physics, handling, and animation verification passes, we discovered f
 | 22 | `0x43b50a: call 0x410a60(ctl, car)` | Ground raycast pass, tumbling (`0x4115d0`), and `0x410350` suspension compression/travel/vibration | `run_ground_pass` + `animate_suspension` | **Category A** |
 | 23 | `0x43b511: call 0x415df0(ctl, car)` | Lagged visual chassis basis (`[ctl +0x04]`) & corner clearance lift (`-0x4ccc`) | `step_visual_chassis_415df0` in `animate_suspension` | **Category A** |
 | 24 | `0x43b517: call 0x467210(car, idx)` | Car reset / off-track recovery dispatcher | `run_reset` in `four_wheel_tail` | **Category A** |
-| 25 | `0x43b537: call 0x47a900` | Time-Trial ghost tick (`0x428320`) & `+0x25 & 0x80` special car tick (`0x484510`) | Ghost/cheat mode not active | **Category C** |
+| 25 | `0x43b537: call 0x47a900` | Time-Trial ghost tick (`FUN_0046c7d0`/`FUN_0046ca70`) & `+0x25 & 0x80` special car tick | `TimeTrialGhostRecording` (`.cmrg` persistence + `composite_ghost_car`) | **Category A** |
 | 26 | `0x43b5de..0x43b821` | Captures post-tick car/wheel/`.obj` targets; snaps `prev = curr` on reset | Handled in `advance_game_frame` (`SubtickRenderSnapshot`) | **Category A** |
 | 27 | `0x43b846..0x43b860: call 0x4343a0(0)` | Camera controller 25 Hz step (`FUN_004343a0`) & reset snap | `camera.update` / `camera.snap` in `advance_game_frame` | **Category A** |
 | 28 | `0x43b8c0..0x43b8d8: call 0x462ac0(car)` | `.cat` node-cursor progress & split/finish tracker | `progress.update` in `try_advance` | **Category A** |
-| 29 | `0x43b8e2: call 0x433750(0)` | DirectInput force-feedback per-tick effect update | Reconstructed in `force_feedback.rs`; host device optional | **Category B** |
+| 29 | `0x43b8e2: call 0x433750(0)` | DirectInput force-feedback per-tick effect update | `FfbRumbleMixer` wired into SDL3 gamepad rumble & `SDL_Haptic` USB wheel/joystick | **Category A** |
 
-### 4.2 `FUN_00439ee0` (`0x439ee0..0x43af16`, Sub-Tick Render Pose & Scene-Graph Evaluator)
+### 4.2 `FUN_00439ee0` (`0x439ee0..0x43af16`, Sub-Tick Render Pose & Scene-Graph Evaluator) & `FUN_004447d0` (3D Cockpit Interior)
 
 | # | Binary Address Range | Target Routine & Role | Live Rust Status (`cmr-app` / `cmr-core`) | Classification |
 | ---: | --- | --- | --- | --- |
 | 1 | `0x43a021..0x43a061` | Interpolates car root transform (`FUN_00435400`) at `alpha_q16` | `interpolate_matrix_435400(&prev_car_world, &curr_car_world, alpha_q16)` | **Category A** |
 | 2 | `0x43a086..0x43a200` | Interpolates lagged visual chassis (`[ctl +0x04]`), Node 5 body roll (`[ctl +0x00]`), heave, bounce, and clearance lift into Node 5 | `WheelRig::locals_interpolated` -> `body_pose` + `interpolate_matrix_435400` | **Category A** |
-| 3 | `0x43a22e..0x43a4b4` | Poses suspension wishbones / axles / struts (`[car +0x64]` child nodes) | Secondary `.c3d` child nodes remain at rest matrices | **Category B** |
-| 4 | `0x43a57f..0x43a754` | Poses the 4 wheel nodes (`[15, 19, 13, 18]`): compression, eased, bounce, wobble, spin, camber, and steer yaw | `interpolate_wheel_animation_state` + `wheel_pose` | **Category A** |
-| 5 | `0x43a770..0x43ad08` | Poses interior steering wheel, driver head/arms, mudflaps (`+0x26 & 2 == 0`), spare wheel, and cockpit gearstick/gauges | Secondary `.c3d` child nodes remain at rest matrices | **Category B** |
+| 3 | `0x43a205..0x43a57e` | Car-scale cheat (`+0x25 & 4`) root scaling & vertical drop | `apply_car_scale_pose_43a205` in `wheel_animation.rs` & `cmr-app` | **Category A** |
+| 4 | `0x43a57f..0x43ad08` | Poses the 4 wheel nodes (`[15, 19, 13, 18]`): compression, eased, bounce, wobble, spin, camber, front/rear steer yaw (`+0x25 & 0x10`), hovercraft 90° fold (`+0x26 & 2`), and Sweden studded narrow snow tyre track inset (`0x4ee41c`) | `WheelRig::locals_interpolated_with_options` + `WheelPoseModifiers` | **Category A** |
+| 5 | `0x4447d0..0x447cf0` | Mode-3 3D driver-seat cockpit interior (`Interiors/*.C3D`: dash, steering wheel, RHD/LHD driver arms, 4-state gear/handbrake reach `FUN_00445f70`, 30-entry wiper sweep `FUN_004469c0`, `0.1m` near clip `FUN_00447cf0`) | `cmr-core::cockpit_interior` + `StageCockpitResources` in `cmr-app` | **Category A** |
 | 6 | `0x43adae..0x43adf9` | Sub-tick camera matrix interpolation (`FUN_00434d40`) | `interpolate_matrix_435400(&prev_camera_world, &curr_camera_world, alpha_q16)` | **Category A** |
 | 7 | `0x43ae01..0x43ae11` | Sub-tick `.moj` kinematic hierarchy interpolation (`FUN_0045c9c0`) | `moving_object_node_locals_interpolated(alpha_q16)` | **Category A** |
 | 8 | `0x43ae16..0x43ae21` | Sub-tick dynamic `.obj` moving-object matrix interpolation (`FUN_00430480`) | `MovingObjects::node_locals_interpolated(alpha_q16)` | **Category A** |
 | 9 | `0x43ae32` | Sub-tick under-car shadow quad interpolation (`FUN_0042aba0`) | `plan_shadow` with `car_world_offset` | **Category A** |
-| 10 | `0x43ae3c..0x43ae43` | Special `+0x25 & 0x80` car animation interpolation (`FUN_00484950`) | Cheat/special mode not active | **Category C** |
+| 10 | `0x43ae3c..0x43ae43` | Special `+0x25 & 0x80` car animation interpolation (`FUN_00484950`) | Cheat/special mode omitted (`non_core_omitted`) | **Category C** |
 
 ---
 
-## 5. Preservation Backlog for `main` Contributors
+## 5. 25 Hz Unicorn x86 Differential Lockstep Oracle & Final Closure
 
-While all `119 / 119` items in [`docs/DECOMP_MAP.md`](DECOMP_MAP.md) are complete and verified for playable single-player stages, Rally School, Time Trial, and Championship progression, contributors working on the `main` (1:1 Preservation) branch can help promote the remaining **Category B** and **Category C** routines to **Category A**:
+To prove mathematical parity against `Rally.exe` (`SHA-256: 0eb6ea96…`) without relying solely on manual disassembly reading, the repository includes a live **25 Hz Unicorn x86 differential lockstep oracle**:
 
-1. **Secondary `.c3d` Car Child-Node Posing in `FUN_00439ee0` (`0x43a210..0x43ad08`)**:
-   - Reconstruct the `[car + 0x64]` node-pointer bindings (`FUN_00404440`) and pose the suspension wishbones/struts (`0x43a22e..0x43a4b4`), interior steering wheel & driver head/arms (`0x43a770..0x43a965`), mudflaps (`0x43a965..0x43aa38`), spare wheel (`0x43aa39..0x43ac05`), and cockpit gearstick/gauges (`0x43ac05..0x43ad08`).
-2. **Per-Car Physics Helpers `FUN_00415d20` & `FUN_004102e0` inside `FUN_00407690` (`0x407988`, `0x4079e4`)**:
-   - Reconstruct `FUN_00415d20` (`ctl + 0x70..+0x84` rolling surface plane normal/height average) and `FUN_004102e0` (`ctl + 0x420` airborne/grounded transition counter) and verify all downstream consumers.
-3. **Full 3x3 World Inertia Tensor Similarity Transform in `FUN_00409f90` (`0x40a2a0..0x40a470`)**:
-   - Audit `car + 0x218..+0x254` (`I_world = R * I_body * R^T`) across normal driving and tumbling transitions.
-4. **Time-Trial Ghost Car `.GHO` Recording & Playback (`0x424ae0..0x428850`, `FUN_00428320`)**:
-   - Wire per-tick ghost capture, `.gho` persistence, and translucent ghost car rendering in Time Trial mode.
-5. **Live Player Race Replay Recording & Post-Stage Replay Playback (`0x46c740..0x46e090`)**:
-   - Wire `FUN_0046c7d0` keyframe ring buffer and `FUN_0046d8f0` RLE control recording into live `GameplaySession` so players can watch full stage replays and save `.SSR` files.
-6. **2-Player Split-Screen (`DAT_00550c08 == 2`) & DirectPlay Network Session Wiring**:
-   - Connect `crates/cmr-core/src/car_vs_car_collision.rs` (`FUN_00442740`) and `crates/cmr-net` into multi-car `GameplaySession` execution.
+- [`scripts/unicorn_oracle.py`](../scripts/unicorn_oracle.py) maps `Rally.exe`'s `.text`, `.rdata`, and `.data` sections into Unicorn Engine, runs `FUN_0048fba0` (`sqrt` LUT), `FUN_0048fc30` (`sin`/`cos` LUT), `FUN_00415cc0` (25 Hz timestep setup), `FUN_00404440`/`FUN_00407270` (car & drivetrain setup), and steps `FUN_0041b270` + `FUN_00407690` across 600 closed-loop ticks (24 seconds of slalom, full-throttle upshifts, rev-limiter bounce, threshold braking, and handbrake hairpins).
+- [`crates/cmr-core/tests/unicorn_differential_oracle.rs`](../crates/cmr-core/tests/unicorn_differential_oracle.rs) executes `cmr-core` over the identical inputs and asserts **0-LSB error** across position, velocity, basis, angular velocity, wheel speeds, suspension, body roll (`+0x88` / `+0x130`), and gearbox state.
+- Differential lockstep caught and resolved a **25× body-roll timestep bug** (`FUN_00415cc0` sets `DAT_004eac6c = qdiv(0x28f5c, 0x28f50) = 0x1000b ≈ 1.0`, whereas passing `0xa3d = 0.04` damped body roll 25× too slowly!), reconstructed the `0x408eca..0x408f4c` rev-limiter RPM bounce and `car + 0x74c` Node-5 roll shake (`0x417ac5..0x417ca7`), and verified `FUN_00415d20` (`scale_contact_response_words`).
+- Automated verification gates [`scripts/check-no-drift.py`](../scripts/check-no-drift.py) and [`scripts/check-function-map.py`](../scripts/check-function-map.py) (`docs/function-map.json`: `2,018` `.text` procedures, `partial = 0`, `implemented_unwired = 0`) enforce zero simulation drift and complete live wiring across CI.

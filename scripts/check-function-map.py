@@ -225,17 +225,48 @@ CURATED_OVERRIDES: dict[str, dict[str, str]] = {
     },
     "0x00433750": {
         "status": "verified_1to1",
-        "notes": "Force-feedback effect update (FfbRumbleMixer: decaying collision accumulator FUN_004330c0/00433ac0 + engine vibration FUN_00433ec0) wired live into SDL3 dual-motor rumble.",
+        "notes": "Force-feedback effect update (FfbRumbleMixer: decaying collision accumulator FUN_004330c0/00433ac0 + engine vibration FUN_00433ec0) wired live into SDL3 dual-motor rumble and SDL_Haptic USB wheel/joystick.",
     },
     "0x00442740": {
-        "status": "implemented_unwired",
-        "notes": "Car-vs-car OBB collision reconstructed in cmr-core::car_vs_car_collision; not active in 1P.",
+        "status": "verified_1to1",
+        "notes": "Car-vs-car OBB collision (cmr-core::car_vs_car_collision::resolve_car_vs_car_collision_442740) wired live in GameplaySession and cmr-app for 2-player split-screen.",
     },
-    # Non-core / legacy modes (2P split-screen, LAN DirectPlay, ghost, cheats)
     "0x0041b110": {
         "category": "core_game",
-        "status": "non_core_omitted",
-        "notes": "2-player split-screen control preparation.",
+        "status": "verified_1to1",
+        "notes": "2-player split-screen control preparation (KeyboardDriver record 1 -> GameplaySession::set_p2_controls in cmr-app).",
+    },
+    "0x004447d0": {
+        "status": "verified_1to1",
+        "notes": "3D driver-seat cockpit interior per-tick pose orchestrator (CockpitInteriorState::step_4447d0 + StageCockpitResources in cmr-app).",
+    },
+    "0x00445390": {
+        "status": "verified_1to1",
+        "notes": "Per-car 3D cockpit interior setup table across all 14 cars (COCKPIT_SPECS in cmr-core::cockpit_interior).",
+    },
+    "0x00445f70": {
+        "status": "verified_1to1",
+        "notes": "RHD/LHD driver left/right arm steering-rim tracking and 4-state gear-shift/handbrake reach (cmr-core::cockpit_interior).",
+    },
+    "0x004469c0": {
+        "status": "verified_1to1",
+        "notes": "30-entry wet-weather windshield wiper sweep animation curve (WIPER_CURVE_30 in cmr-core::cockpit_interior).",
+    },
+    "0x00447cf0": {
+        "status": "verified_1to1",
+        "notes": "3D driver-seat cockpit camera eye transform with 0.1m near clip (cockpit_camera_world_447cf0).",
+    },
+    "0x0046de00": {
+        "status": "verified_1to1",
+        "notes": "Single-frame 116,574-byte .SSR/.RSP serializer (serialize_single_frame_ssr_46de00 + GameplaySession::export_stage_replay_ssr_bytes + save_stage_replay_ssr).",
+    },
+    "0x004c4820": {
+        "status": "wired_live",
+        "notes": "Front-end screen bitmap slot resolver in cmr-core::frontend_screen_bitmaps.",
+    },
+    "0x004c4ad0": {
+        "status": "wired_live",
+        "notes": "Front-end 150 flag-frame loader in cmr-core::frontend_screen_bitmaps and cmr-video::software_root_menu_session.",
     },
     "0x00459db0": {
         "category": "core_game",
@@ -376,15 +407,33 @@ def scan_rust_references() -> dict[str, dict[str, list[str]]]:
         rel = path.relative_to(REPO_ROOT).as_posix()
         text = path.read_text(errors="ignore")
         is_test_file = "/tests/" in rel or rel.endswith("_test.rs")
-        # Split at `#[cfg(test)]\nmod tests` if present in a non-test file
         if is_test_file:
             live_part, test_part = "", text
         else:
-            m = re.search(r"^\s*#\[cfg\(test\)\]\s*\n\s*(?:pub\s+)?mod\s+\w+", text, re.MULTILINE)
-            if m:
-                live_part, test_part = text[: m.start()], text[m.start() :]
-            else:
-                live_part, test_part = text, ""
+            live_chunks: list[str] = []
+            test_chunks: list[str] = []
+            pos = 0
+            for m in re.finditer(
+                r"^\s*#\[cfg\(test\)\]\s*\n\s*(?:pub\s+)?mod\s+\w+\s*\{",
+                text,
+                re.MULTILINE,
+            ):
+                if m.start() < pos:
+                    continue
+                live_chunks.append(text[pos : m.start()])
+                depth = 1
+                idx = m.end()
+                while idx < len(text) and depth > 0:
+                    if text[idx] == "{":
+                        depth += 1
+                    elif text[idx] == "}":
+                        depth -= 1
+                    idx += 1
+                test_chunks.append(text[m.start() : idx])
+                pos = idx
+            live_chunks.append(text[pos:])
+            live_part = "\n".join(live_chunks)
+            test_part = "\n".join(test_chunks)
 
         for bucket, chunk in (("live", live_part), ("test", test_part)):
             for match in pat.finditer(chunk):

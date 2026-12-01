@@ -132,8 +132,7 @@ fn nearest_nonzero_map(embedded: &[BitmapPaletteEntry], active: &LegacyPalette25
         let source = embedded[source_index];
         let mut best_distance = 768u16;
         let mut best_index = 1u8;
-        for destination_index in 1..256 {
-            let destination = active.entries[destination_index];
+        for (destination_index, &destination) in active.entries.iter().enumerate().skip(1) {
             let distance = u16::from(source.red.abs_diff(destination.red))
                 + u16::from(source.green.abs_diff(destination.green))
                 + u16::from(source.blue.abs_diff(destination.blue));

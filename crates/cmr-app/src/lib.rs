@@ -159,9 +159,14 @@ use cmr_video::software_root_menu_session::{
     with_software_root_menu_session, with_software_root_menu_session_palettes,
 };
 use cmr_video::software_stage_scene::{
-    StageC3dTextureError, StageC3dTextures, StageSceneComposeError, StageSceneFrameStats,
+    StageC3dTextureError, StageC3dTextures, StageSceneComposeError, StageSceneFrame,
+    StageSceneFrameStats, compose_stage_scene_frame_color_key_rgb565,
+    compose_stage_scene_frame_color_key_with_projection_rgb565, compose_stage_scene_frame_rgb565,
+    compose_stage_scene_frame_with_projection_rgb565,
+};
+#[cfg(test)]
+use cmr_video::software_stage_scene::{
     compose_stage_scene_frame, compose_stage_scene_frame_color_key,
-    compose_stage_scene_frame_with_projection,
 };
 use cmr_video::{
     SoftwareIndexedBackend, SoftwarePresentedFrame, SoftwarePresentedFrameDigest,
@@ -2458,6 +2463,10 @@ pub struct StageRenderResources {
     night_pool_draw: Option<([i32; 3], i32)>,
     /// `.obj` scene-graph local matrix overrides for hit/moving objects (`FUN_00452b70`).
     object_locals: Vec<(usize, [i32; 16])>,
+    /// Retained 3D in-car cockpit `.C3D` meshes (`FUN_00444bd0` / `FUN_00445390`).
+    cockpit: Option<StageCockpitResources>,
+    /// This frame's posed 3D cockpit (`(body_world, locals)`) when Mode 3 is active.
+    cockpit_draw: Option<([i32; 16], cmr_core::cockpit_interior::CockpitPosedLocals)>,
     palette: [PaletteEntry; 256],
     projection: (f32, f32, f32, f32),
     modern_settings: Option<cmr_core::modern_settings::ModernSettings>,
@@ -2571,6 +2580,8 @@ impl StageRenderResources {
             lamp_flare_basis: ([0; 3], [0; 3]),
             night_pool_draw: None,
             object_locals: Vec::new(),
+            cockpit: None,
+            cockpit_draw: None,
             palette,
             projection: cmr_core::c3d_camera::gameplay_projection_default(
                 ROOT_EXTENT.width,
@@ -2946,7 +2957,17 @@ impl StageRenderResources {
         self.car_scene_pristine = Some(scene.clone());
         self.car_scene = Some(scene);
         self.car_textures = Some(textures);
+        self.cockpit = StageCockpitResources::load(&store, car_code);
+        self.cockpit_draw = None;
         self.rebuild_gpu_foreground()
+    }
+
+    /// Set or clear this frame's 3D in-car cockpit draw (`FUN_004447d0`).
+    pub fn set_cockpit_draw(
+        &mut self,
+        cockpit_draw: Option<([i32; 16], cmr_core::cockpit_interior::CockpitPosedLocals)>,
+    ) {
+        self.cockpit_draw = cockpit_draw;
     }
 
     /// The state-4 car load (`FUN_00480e60` then `FUN_0041efe0`): the car
@@ -3627,15 +3648,15 @@ impl StageRenderResources {
         out.with_rgba8(rgba8.into_boxed_slice()).unwrap_or(frame)
     }
 
-    /// Composite a translucent Time-Trial ghost car rendered directly from the
-    /// pristine `.c3d` car mesh at its `SnapshotCarLane` 4x4 Q16.16 pose
-    /// (`FUN_0046c910` / `FUN_0046ca70`), with exact camera projection and
-    /// single-layer depth-tested alpha blending.
+    /// Composite a translucent Time-Trial ghost car (or solid 2-player opponent car
+    /// when `solid_opponent` is `true`) rendered directly from the pristine `.c3d`
+    /// car mesh at its 4x4 Q16.16 pose (`FUN_0046c910` / `FUN_0046ca70`).
     fn composite_ghost_car(
         &self,
         frame: SoftwarePresentedFrame,
         camera_world: &[i32; 16],
         ghost_pose: Option<&[i32; 16]>,
+        solid_opponent: bool,
     ) -> SoftwarePresentedFrame {
         let Some(pose) = ghost_pose else {
             return frame;
@@ -3873,7 +3894,6 @@ impl StageRenderResources {
             }
             out
         });
-        // Single-layer translucent holographic cyan-silver blend over the ghost silhouette.
         for ly in 0..bh {
             let py = (by0 as usize) + ly;
             let row = ly * bw;
@@ -3884,13 +3904,19 @@ impl StageRenderResources {
                 }
                 let px = (bx0 as usize) + lx;
                 let off = (py * wu + px) * 4;
-                let gr = (145.0 * shade) as u32;
-                let gg = (225.0 * shade) as u32;
-                let gb = (255.0 * shade) as u32;
-                // Alpha = 42% (107/255)
-                rgba8[off] = ((u32::from(rgba8[off]) * 148 + gr * 107) / 255) as u8;
-                rgba8[off + 1] = ((u32::from(rgba8[off + 1]) * 148 + gg * 107) / 255) as u8;
-                rgba8[off + 2] = ((u32::from(rgba8[off + 2]) * 148 + gb * 107) / 255) as u8;
+                if solid_opponent {
+                    rgba8[off] = (220.0 * shade) as u8;
+                    rgba8[off + 1] = (65.0 * shade) as u8;
+                    rgba8[off + 2] = (50.0 * shade) as u8;
+                } else {
+                    let gr = (145.0 * shade) as u32;
+                    let gg = (225.0 * shade) as u32;
+                    let gb = (255.0 * shade) as u32;
+                    // Alpha = 42% (107/255)
+                    rgba8[off] = ((u32::from(rgba8[off]) * 148 + gr * 107) / 255) as u8;
+                    rgba8[off + 1] = ((u32::from(rgba8[off + 1]) * 148 + gg * 107) / 255) as u8;
+                    rgba8[off + 2] = ((u32::from(rgba8[off + 2]) * 148 + gb * 107) / 255) as u8;
+                }
             }
         }
         let Ok(out) =
@@ -4165,13 +4191,42 @@ impl StageRenderResources {
         car_world: Option<&[i32; 16]>,
         wheels: &[(usize, [i32; 16])],
     ) -> Result<RenderedStageFrameOutput, StageFrameError> {
-        let car_node_worlds = self.car_scene.as_ref().zip(car_world).map(|(scene, root)| {
-            cmr_core::c3d_transform::scene_world_transforms_with_locals(
-                scene.group0_records(),
-                root,
-                wheels,
-            )
-        });
+        let hidden_car_world;
+        let effective_car_world = match (car_world, self.cockpit_draw.is_some()) {
+            (Some(cw), true) => {
+                hidden_car_world = [
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    cw[12],
+                    cw[13].wrapping_sub(500 << 16),
+                    cw[14],
+                    0x1_0000,
+                ];
+                Some(&hidden_car_world)
+            }
+            (other, _) => other,
+        };
+        let car_node_worlds =
+            self.car_scene
+                .as_ref()
+                .zip(effective_car_world)
+                .map(|(scene, root)| {
+                    cmr_core::c3d_transform::scene_world_transforms_with_locals(
+                        scene.group0_records(),
+                        root,
+                        wheels,
+                    )
+                });
         let object_node_worlds = if car_node_worlds.is_some() && self.object_textures.is_some() {
             self.bundle.objects().map(|objects| {
                 cmr_core::c3d_transform::scene_world_transforms_with_locals(
@@ -4209,6 +4264,12 @@ impl StageRenderResources {
                 self.lamp_flare_basis,
                 self.night_pool_draw,
             );
+            let cockpit_args = (
+                self.cockpit.as_ref(),
+                self.cockpit_draw,
+                &self.palette,
+                self.projection,
+            );
             let blend = |scene: &mut cmr_video::software_stage_scene::StageSceneFrame| {
                 // `WgpuStageRenderer` draws both the stage and the car (`alpha = 0`)
                 // into the shared depth buffer before `post_blend_gpu_frame`. Mask
@@ -4233,14 +4294,28 @@ impl StageRenderResources {
                 }
                 scene.restore_masked_depths(&saved_car_depths);
                 blend_sprite_draws(scene, camera, sprites.0, sprites.1)?;
-                blend_lamp_draws(scene, camera, lamps.0, lamps.1, lamps.2, lamps.3)
+                blend_lamp_draws(scene, camera, lamps.0, lamps.1, lamps.2, lamps.3)?;
+                if let Some(cockpit_frame) = compose_cockpit_overlay_frame(
+                    cockpit_args.0,
+                    cockpit_args.1,
+                    cockpit_args.2,
+                    cockpit_args.3,
+                    camera,
+                    scene.extent(),
+                )? {
+                    scene
+                        .overlay_opaque_foreground(&cockpit_frame)
+                        .map_err(StageFrameError::Compose)?;
+                }
+                Ok(())
             };
             let post: Option<&PostBlend<'_>> = (shadow.is_some()
                 || !self.sprite_draws.is_empty()
                 || !self.mark_draws.is_empty()
                 || !self.lamp_overlay_draws.is_empty()
                 || !self.lamp_flare_draws.is_empty()
-                || self.night_pool_draw.is_some())
+                || self.night_pool_draw.is_some()
+                || cockpit_args.1.is_some())
             .then_some(&blend);
             let mut dynamic_sets: Vec<&[[i32; 16]]> = Vec::with_capacity(2);
             if let Some(car_worlds) = car_node_worlds.as_deref() {
@@ -4298,6 +4373,21 @@ impl StageRenderResources {
         WheelRig::from_scene(self.car_scene.as_ref()?)
     }
 
+    fn compose_cockpit_overlay(
+        &self,
+        camera: &[i32; 16],
+        target_extent: [u16; 2],
+    ) -> Result<Option<StageSceneFrame>, StageFrameError> {
+        compose_cockpit_overlay_frame(
+            self.cockpit.as_ref(),
+            self.cockpit_draw,
+            &self.palette,
+            self.projection,
+            camera,
+            target_extent,
+        )
+    }
+
     fn compose_software(
         &self,
         camera: &[i32; 16],
@@ -4310,7 +4400,7 @@ impl StageRenderResources {
             VERTEXTYPE_LVERTEX,
         )
         .map_err(StageFrameError::Scene)?;
-        let mut frame = compose_stage_scene_frame(
+        let mut frame = compose_stage_scene_frame_rgb565(
             &scene,
             camera,
             [ROOT_EXTENT.width, ROOT_EXTENT.height],
@@ -4356,7 +4446,7 @@ impl StageRenderResources {
                 locals,
             )
             .map_err(StageFrameError::Scene)?;
-            let graph_frame = compose_stage_scene_frame_color_key(
+            let graph_frame = compose_stage_scene_frame_color_key_rgb565(
                 &graph_scene,
                 camera,
                 [ROOT_EXTENT.width, ROOT_EXTENT.height],
@@ -4377,11 +4467,13 @@ impl StageRenderResources {
             frame.apply_night_pool(camera, light_world, radius_q16, None);
         }
 
-        if let (Some(car_scene), Some(car_textures), Some(car_world)) = (
-            self.car_scene.as_ref(),
-            self.car_textures.as_ref(),
-            car_world,
-        ) {
+        if self.cockpit_draw.is_none()
+            && let (Some(car_scene), Some(car_textures), Some(car_world)) = (
+                self.car_scene.as_ref(),
+                self.car_textures.as_ref(),
+                car_world,
+            )
+        {
             let car_policy = in_race_car_load_policy(WINDOWED_BODY_LOAD_BRANCH, false);
             let car = StageScene::from_c3d_with_locals(
                 car_scene,
@@ -4390,7 +4482,7 @@ impl StageRenderResources {
                 wheels,
             )
             .map_err(StageFrameError::Scene)?;
-            let car_frame = compose_stage_scene_frame_color_key(
+            let car_frame = compose_stage_scene_frame_color_key_rgb565(
                 &car,
                 camera,
                 [ROOT_EXTENT.width, ROOT_EXTENT.height],
@@ -4424,7 +4516,7 @@ impl StageRenderResources {
                 ROOT_EXTENT.width,
                 ROOT_EXTENT.height,
             );
-            let background = compose_stage_scene_frame_with_projection(
+            let background = compose_stage_scene_frame_with_projection_rgb565(
                 &horizon_scene,
                 camera,
                 [ROOT_EXTENT.width, ROOT_EXTENT.height],
@@ -4456,6 +4548,13 @@ impl StageRenderResources {
             &self.lamp_flare_draws,
             self.lamp_flare_basis,
         )?;
+        if let Some(cockpit_frame) =
+            self.compose_cockpit_overlay(camera, [ROOT_EXTENT.width, ROOT_EXTENT.height])?
+        {
+            frame
+                .overlay_opaque_foreground(&cockpit_frame)
+                .map_err(StageFrameError::Compose)?;
+        }
 
         let presented = frame
             .to_presented_frame()
@@ -4469,6 +4568,108 @@ impl StageRenderResources {
             draw_ops: self.draw_ops,
             textures: self.textures.len(),
             stats: StageRenderStats::Software(*frame.stats()),
+        })
+    }
+}
+
+struct StageCockpitPart {
+    scene: C3dFile,
+    textures: StageC3dTextures,
+}
+
+fn compose_cockpit_overlay_frame(
+    cockpit: Option<&StageCockpitResources>,
+    cockpit_draw: Option<([i32; 16], cmr_core::cockpit_interior::CockpitPosedLocals)>,
+    palette: &[PaletteEntry; 256],
+    projection: (f32, f32, f32, f32),
+    camera: &[i32; 16],
+    target_extent: [u16; 2],
+) -> Result<Option<StageSceneFrame>, StageFrameError> {
+    let (Some(cockpit), Some((body_world, locals))) = (cockpit, cockpit_draw) else {
+        return Ok(None);
+    };
+    let (pw, ph, z_near, z_far) = projection;
+    let scale = cmr_core::cockpit_interior::COCKPIT_Z_NEAR / z_near.max(1e-4);
+    let proj = (
+        pw * scale,
+        ph * scale,
+        cmr_core::cockpit_interior::COCKPIT_Z_NEAR,
+        z_far,
+    );
+    let parts = [
+        (cockpit.dash.as_ref(), Some(locals.dash_local), Some(0u8)),
+        (cockpit.wiper1.as_ref(), locals.wiper1_local, Some(0u8)),
+        (cockpit.wiper2.as_ref(), locals.wiper2_local, Some(0u8)),
+        (cockpit.wheel.as_ref(), Some(locals.wheel_local), Some(0u8)),
+        (cockpit.arm_a.as_ref(), Some(locals.arm_a_local), None),
+        (cockpit.arm_b.as_ref(), Some(locals.arm_b_local), None),
+    ];
+    let mut combined: Option<StageSceneFrame> = None;
+    for (part_opt, local_opt, key_opt) in parts {
+        let (Some(part), Some(part_local)) = (part_opt, local_opt) else {
+            continue;
+        };
+        let world = cmr_core::c3d_camera::matmul_q16(&part_local, &body_world);
+        let part_scene = StageScene::from_c3d(&part.scene, &world, VERTEXTYPE_LVERTEX)
+            .map_err(StageFrameError::Scene)?;
+        let part_frame = compose_stage_scene_frame_color_key_with_projection_rgb565(
+            &part_scene,
+            camera,
+            target_extent,
+            palette,
+            SoftwareC3dIndexedQuantization::NearestRgbL1LowestIndexNoDither,
+            proj,
+            key_opt,
+            |ordinal| part.textures.texture_for_ordinal(ordinal),
+        )
+        .map_err(StageFrameError::Compose)?;
+        combined = Some(match combined {
+            None => part_frame,
+            Some(prev) => prev
+                .merge_nearest(&part_frame)
+                .map_err(StageFrameError::Compose)?,
+        });
+    }
+    Ok(combined)
+}
+
+struct StageCockpitResources {
+    car_id: u8,
+    dash: Option<StageCockpitPart>,
+    wheel: Option<StageCockpitPart>,
+    arm_a: Option<StageCockpitPart>,
+    arm_b: Option<StageCockpitPart>,
+    wiper1: Option<StageCockpitPart>,
+    wiper2: Option<StageCockpitPart>,
+}
+
+impl StageCockpitResources {
+    fn load(store: &AssetStore, car_code: &str) -> Option<Self> {
+        let car_id = cmr_core::cockpit_interior::car_id_from_code(car_code);
+        let spec = cmr_core::cockpit_interior::cockpit_spec_for_car(car_id);
+        let load_part = |path: &str| -> Option<StageCockpitPart> {
+            let bytes = store.load(path).ok()?;
+            let scene = parse_c3d(&bytes, C3dLimits::default()).ok()?;
+            let textures = StageC3dTextures::prepare(&scene, BitmapLimits::default()).ok()?;
+            Some(StageCockpitPart { scene, textures })
+        };
+        let dash = load_part(spec.dash_c3d)?;
+        let wheel = load_part(spec.wheel_c3d);
+        let arm_a = load_part(spec.arm_slot_a_c3d);
+        let arm_b = load_part(spec.arm_slot_b_c3d);
+        let (wiper1, wiper2) = if spec.has_wipers {
+            (load_part(spec.wiper_c3d), load_part(spec.wiper_c3d))
+        } else {
+            (None, None)
+        };
+        Some(Self {
+            car_id,
+            dash: Some(dash),
+            wheel,
+            arm_a,
+            arm_b,
+            wiper1,
+            wiper2,
         })
     }
 }
@@ -4672,14 +4873,14 @@ impl WheelRig {
         })
     }
 
-    fn body_local(&self, car: &CarState) -> [i32; 16] {
+    fn body_local(&self, car: &CarState, no_ride_offset: bool) -> [i32; 16] {
         cmr_core::wheel_animation::body_pose(
             &car.four_wheel.wheels,
             car.motion.basis,
             self.body_rest_translation,
             self.radius,
             car.motion.compiled_half_words.y.raw(),
-            false,
+            no_ride_offset,
         )
     }
 
@@ -4698,12 +4899,39 @@ impl WheelRig {
 
     /// Sub-tick interpolated wheel and body node locals (`FUN_00439ee0` /
     /// `FUN_00435400`) between `prev_car` (`+0x54`) and `curr_car` (`+0x94`).
+    #[cfg(test)]
     fn locals_interpolated(
         &self,
         prev_car: &CarState,
         curr_car: &CarState,
         setup_800: [i32; 4],
         analog_steer: bool,
+        alpha_q16: i32,
+        trig: &[i32],
+    ) -> Vec<(usize, [i32; 16])> {
+        self.locals_interpolated_with_options(
+            prev_car,
+            curr_car,
+            setup_800,
+            analog_steer,
+            false,
+            false,
+            cmr_core::wheel_animation::WheelPoseModifiers::default(),
+            alpha_q16,
+            trig,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn locals_interpolated_with_options(
+        &self,
+        prev_car: &CarState,
+        curr_car: &CarState,
+        setup_800: [i32; 4],
+        analog_steer: bool,
+        rear_steer: bool,
+        no_ride_offset: bool,
+        modifiers: cmr_core::wheel_animation::WheelPoseModifiers,
         alpha_q16: i32,
         trig: &[i32],
     ) -> Vec<(usize, [i32; 16])> {
@@ -4731,18 +4959,20 @@ impl WheelRig {
             half_height_30: curr_car.motion.compiled_half_words.y.raw(),
             steer_angle,
             setup_800,
-            rear_steer: false,
-            no_ride_offset: false,
+            rear_steer,
+            no_ride_offset,
         };
         let mut out: Vec<(usize, [i32; 16])> = (0..4)
             .filter_map(|wheel| {
-                cmr_core::wheel_animation::wheel_pose(&state, &input, wheel, trig)
-                    .map(|local| (self.records[wheel], local))
+                cmr_core::wheel_animation::wheel_pose_with_modifiers(
+                    &state, &input, modifiers, wheel, trig,
+                )
+                .map(|local| (self.records[wheel], local))
             })
             .collect();
         if let Some(body_index) = self.body_record {
-            let prev_body = self.body_local(prev_car);
-            let curr_body = self.body_local(curr_car);
+            let prev_body = self.body_local(prev_car, no_ride_offset);
+            let curr_body = self.body_local(curr_car, no_ride_offset);
             let body_local = cmr_core::wheel_animation::interpolate_matrix_435400(
                 &prev_body, &curr_body, alpha_q16,
             );
@@ -4762,6 +4992,10 @@ struct SubtickRenderSnapshot {
     curr_car: CarState,
     setup_800: Option<[i32; 4]>,
     steer_analog: bool,
+    rear_steer: bool,
+    no_ride_offset: bool,
+    wheel_modifiers: cmr_core::wheel_animation::WheelPoseModifiers,
+    cockpit_locals: Option<cmr_core::cockpit_interior::CockpitPosedLocals>,
     single_alpha: bool,
     fade_step: FadeComposite,
     quad_under_hud: bool,
@@ -4790,6 +5024,9 @@ struct ViewHarness {
     trig: [i32; cmr_core::fixed_point::TRIG_TABLE_LEN],
     /// The camera record as the last camera-driver run left it.
     last: Option<[i32; 16]>,
+    /// 3D driver-seat cockpit interior animation state (`FUN_004447d0`).
+    cockpit: cmr_core::cockpit_interior::CockpitInteriorState,
+    cockpit_locals: Option<cmr_core::cockpit_interior::CockpitPosedLocals>,
     /// Whether the 75 Hz sub-tick render interpolator (`FUN_004a7c90` /
     /// `FUN_00439ee0` / `FUN_00435400`) is active for this session.
     subtick_enabled: bool,
@@ -4805,6 +5042,12 @@ struct ViewHarness {
     prev_replay_keys: u8,
     /// Stateful force-feedback mixer (`FUN_00433750` / `FUN_00433ac0` / `FUN_00433ec0`).
     ffb: cmr_core::force_feedback::FfbRumbleMixer,
+    /// Player 2 keyboard driver (`FUN_0041b110`, record 1) and camera controller
+    /// for 2-player split-screen (`DAT_00550c08 == 2`).
+    keyboard_p2: KeyboardDriver,
+    controller_p2: ViewController,
+    last_p2: Option<[i32; 16]>,
+    prev_f2_down: bool,
 }
 
 impl ViewHarness {
@@ -4818,11 +5061,12 @@ impl ViewHarness {
         )
     }
 
-    /// In-race view gate: both interior cockpit poses are reachable; the
-    /// showroom pose is a front-end mode, not an in-race one.
+    /// Single-player in-race view gate (`FUN_00434210` at `0x43427b..0x4342b5`):
+    /// chase near/far (`5`/`6`), bonnet/bumper (`1`/`2`), AND the 3D driver-seat
+    /// cockpit (`Mode 3` / `FUN_00444770` -> `FUN_004447d0`) are all reachable!
     const GATE: ViewGate = ViewGate {
         cockpit_enabled: true,
-        showroom_allowed: false,
+        showroom_allowed: true,
     };
     /// Fixed harness seed for the cinematic view-offset RNG draws.
     const VIEW_SEED: u32 = 1;
@@ -4833,13 +5077,38 @@ impl ViewHarness {
             rng: GameLcg::new(Self::VIEW_SEED),
             trig: cmr_core::fixed_point::build_sine_table(),
             last: None,
+            cockpit: cmr_core::cockpit_interior::CockpitInteriorState::new(0),
+            cockpit_locals: None,
             subtick_enabled: false,
             prev_tick_pose: None,
             subtick_snapshot: None,
             active_input_is_gamepad: false,
             prev_replay_keys: 0,
             ffb: cmr_core::force_feedback::FfbRumbleMixer::new(),
+            keyboard_p2: KeyboardDriver::player_two(),
+            controller_p2: ViewController::new(CameraMode::ChaseNear),
+            last_p2: None,
+            prev_f2_down: false,
         }
+    }
+
+    fn update_p2(
+        &mut self,
+        change_view: bool,
+        position: Vec3,
+        heading: u16,
+        pal: bool,
+    ) -> [i32; 16] {
+        let two_player_gate = ViewGate {
+            cockpit_enabled: true,
+            showroom_allowed: false,
+        };
+        if change_view && self.controller_p2.mode() != CameraMode::Helmet {
+            self.controller_p2.cycle(two_player_gate, &mut self.rng);
+        }
+        let world = self.controller_p2.update(position, heading, pal);
+        self.last_p2 = Some(world);
+        world
     }
 
     /// Cycles to the next recovered view when the change-view action fired
@@ -6633,6 +6902,19 @@ impl FrontEndConfig {
         let _ = std::fs::write(path, ghost.to_bytes());
     }
 
+    fn save_stage_replay_ssr(&self, country: u8, stage: u8, ssr_bytes: &[u8]) {
+        let Some(dir) = self.file.as_ref().and_then(|p| p.parent()) else {
+            return;
+        };
+        let save_dir = dir.join("save");
+        let _ = std::fs::create_dir_all(&save_dir);
+        let _ = std::fs::write(
+            save_dir.join(format!("replay_c{country}_s{stage}.ssr")),
+            ssr_bytes,
+        );
+        let _ = std::fs::write(save_dir.join("last_replay.ssr"), ssr_bytes);
+    }
+
     /// [`FrontEndConfig::new`] with the executable's default hi-score and
     /// table block (`0x506230`, copied to `+0xc98` by the defaults), the
     /// host's computer name and the game text `0x5f` the default player
@@ -6985,7 +7267,7 @@ fn advance_game_frame<C: HostClock>(
     let root_tick = if session.event().in_session() {
         None
     } else {
-        Some(front_end_frame(
+        let tick = front_end_frame(
             session,
             root_interaction,
             config,
@@ -6993,7 +7275,12 @@ fn advance_game_frame<C: HostClock>(
             keyboard,
             &input,
             clock.millis(),
-        ))
+        );
+        camera.keyboard_p2 = KeyboardDriver::new(
+            root_interaction.screens().controls().keyboards[1],
+            cmr_core::input_map::ControlConfig::default(),
+        );
+        Some(tick)
     };
     // `DAT_00bbabec`: with the front end's animation option off every fade
     // is instant.
@@ -7078,6 +7365,28 @@ fn advance_game_frame<C: HostClock>(
     let controls = drive.controls;
     let change_view = drive.car.change_view_fired;
     let steer_analog = drive.car.steer_analog;
+    // F2 (`VK_F2 = 0x71`) rising-edge toggles 2-player split-screen (`DAT_00550c08 == 2`)
+    // during State 5 driving when not in Rally School.
+    let f2_down = input.keys.is_keyboard_down(0x71);
+    if f2_down
+        && !camera.prev_f2_down
+        && session.state().id() == 5
+        && !session.event().globals.school_d3ca88
+    {
+        let next = !session.is_two_player_split_screen();
+        session.set_two_player_split_screen(Some(next));
+    }
+    camera.prev_f2_down = f2_down;
+    let p2_change_view = if session.is_two_player_split_screen() {
+        let p2_drive =
+            camera
+                .keyboard_p2
+                .poll(|vk| input.keys.is_keyboard_down(vk), response, true);
+        session.set_p2_controls(p2_drive.controls);
+        p2_drive.car.change_view_fired
+    } else {
+        false
+    };
     // Interactive State-8 replay controls (`FUN_0046c7d0` / `FUN_0046ca70`):
     // P toggles pause, [ / ] seek ±2s via keyframes, Home restarts from tick 0.
     apply_state_8_replay_keys(session, input.keys, &mut camera.prev_replay_keys);
@@ -7145,15 +7454,18 @@ fn advance_game_frame<C: HostClock>(
     }
     if session.take_damage_writeback() {
         let event = session.event();
+        let country = event.cfg.cursor_168 & 0xf;
+        let stage_idx = event.cfg.cursor_168 >> 4;
+        let car_sel = event.cfg.car_0b6 & 0xf;
+        if let Some(ssr_bytes) = session.export_stage_replay_ssr_bytes(car_sel) {
+            config.save_stage_replay_ssr(country, stage_idx, &ssr_bytes);
+        }
         if event.cfg.mode_166 & 3 != 2 {
             let carry = event.globals.school_d3ca88 || event.cfg.cursor_168 & 0xf0 != 0x50;
             let fractions = session.car_setup().setup_800;
             let live = cmr_core::config_commit::live_mut(&mut config.image);
             cmr_core::car_damage::stage_end(&mut live[0x9a..0xb6], &fractions, carry);
         } else {
-            let country = event.cfg.cursor_168 & 0xf;
-            let stage_idx = event.cfg.cursor_168 >> 4;
-            let car_sel = event.cfg.car_0b6 & 0xf;
             let finish_cs =
                 elapsed_centiseconds(session.stage_clock(), Fixed16::ZERO).max(0) as u32;
             if let Some(new_ghost) = session.build_new_best_ghost(finish_cs, car_sel) {
@@ -7213,7 +7525,7 @@ fn advance_game_frame<C: HostClock>(
         } else {
             (car.heading, camera.car_world(car.position, car.heading))
         };
-        let curr_camera_world = if matches!(
+        let mut curr_camera_world = if matches!(
             advanced.route,
             Some(RenderRoute::OverlayAlt | RenderRoute::FadeComposite)
         ) {
@@ -7221,8 +7533,69 @@ fn advance_game_frame<C: HostClock>(
         } else {
             camera.update(change_view, car.position, heading, false)
         };
+        let rear_steer = live_cfg[0x25] & 0x10 != 0;
+        let no_ride_offset = live_cfg[0x25] & 0x04 != 0;
+        let car_id = resources
+            .cockpit
+            .as_ref()
+            .map_or(session.event().cfg.car_0b6 & 0x0f, |c| c.car_id);
+        let wheel_modifiers = cmr_core::wheel_animation::WheelPoseModifiers {
+            hovercraft_fold: live_cfg[0x26] & 0x02 != 0,
+            narrow_snow_tyres: session.tyre_variant_758() == Some(3),
+            car_id,
+        };
+        let mut curr_car_world = car_model_world_q16(&harness_car_world);
+        if no_ride_offset {
+            curr_car_world = cmr_core::wheel_animation::apply_car_scale_pose_43a205(
+                &curr_car_world,
+                0,
+                car.motion.compiled_half_words.y.raw(),
+            );
+        }
+        let rig = resources.wheel_rig();
+        let cockpit_3d_active = !session.is_two_player_split_screen()
+            && camera.controller.mode() == CameraMode::Showroom
+            && resources.cockpit.is_some();
+        let cockpit_locals = if cockpit_3d_active {
+            if camera.cockpit.car_id != car_id {
+                camera.cockpit = cmr_core::cockpit_interior::CockpitInteriorState::new(car_id);
+                camera.cockpit_locals = None;
+            }
+            let curr_body_local =
+                rig.map_or(MATRIX_IDENTITY_Q16, |r| r.body_local(&car, no_ride_offset));
+            let curr_body_world =
+                cmr_core::c3d_camera::matmul_q16(&curr_body_local, &curr_car_world);
+            curr_camera_world =
+                cmr_core::cockpit_interior::cockpit_camera_world_447cf0(&curr_body_world, car_id);
+            if advanced.stepped || camera.cockpit_locals.is_none() {
+                let steer_angle_bam = if steer_analog {
+                    car.four_wheel.steering.target_3e2
+                } else {
+                    car.four_wheel.steering.angle_3e0
+                };
+                let wet_weather = audio.effects.as_ref().is_some_and(|e| e.wet_k > 0);
+                let heavy_rain = audio.effects.as_ref().is_some_and(|e| e.wet_k >= 0x1_0000);
+                let locals = camera.cockpit.step_4447d0(
+                    cmr_core::cockpit_interior::CockpitStepInput {
+                        steer_angle_bam,
+                        shifting_gear: car.four_wheel.gearbox.shift_40c,
+                        shift_direction: car.four_wheel.gearbox.last_direction_442,
+                        handbrake_active: controls.handbrake,
+                        wet_weather,
+                        heavy_rain,
+                        sky_exposed: true,
+                        alt_arm_posture: live_cfg[0x24] & 0x80 != 0,
+                    },
+                    &camera.trig,
+                );
+                camera.cockpit_locals = Some(locals);
+            }
+            camera.cockpit_locals
+        } else {
+            camera.cockpit_locals = None;
+            None
+        };
         tick_camera = Some(curr_camera_world);
-        let curr_car_world = car_model_world_q16(&harness_car_world);
         let hud_input = live_race_hud_inputs(
             car,
             session.prepared_hud_values(false, false),
@@ -7254,6 +7627,7 @@ fn advance_game_frame<C: HostClock>(
             camera.prev_tick_pose = Some((curr_camera_world, curr_car_world, car));
         }
         let use_subtick = camera.subtick_enabled
+            && !session.is_two_player_split_screen()
             && advanced.stepped
             && session.state().id() == 5
             && session.results().is_none();
@@ -7267,6 +7641,10 @@ fn advance_game_frame<C: HostClock>(
                 curr_car: car,
                 setup_800,
                 steer_analog,
+                rear_steer,
+                no_ride_offset,
+                wheel_modifiers,
+                cockpit_locals,
                 single_alpha,
                 fade_step,
                 quad_under_hud,
@@ -7298,7 +7676,7 @@ fn advance_game_frame<C: HostClock>(
         // starts at `alpha_q16 = 0` (`prev`) so sub-ticks advance uniformly from
         // `0x0000` to `0x1_0000` across the 40 ms period with no 25 Hz jump.
         let alpha_q16 = if use_subtick { 0 } else { 0x1_0000 };
-        let camera_world = cmr_core::wheel_animation::interpolate_matrix_435400(
+        let mut camera_world = cmr_core::wheel_animation::interpolate_matrix_435400(
             &prev_camera_world,
             &curr_camera_world,
             alpha_q16,
@@ -7308,15 +7686,17 @@ fn advance_game_frame<C: HostClock>(
             &curr_car_world,
             alpha_q16,
         );
-        let rig = resources.wheel_rig();
         // A four-wheel car's wheel and body nodes are posed from its animation
         // words (`FUN_00439ee0`); the planar harness has none.
         let wheels = match (setup_800, rig) {
-            (Some(setup_800), Some(rig)) => rig.locals_interpolated(
+            (Some(setup_800), Some(rig)) => rig.locals_interpolated_with_options(
                 &prev_car,
                 &car,
                 setup_800,
                 steer_analog,
+                rear_steer,
+                no_ride_offset,
+                wheel_modifiers,
                 alpha_q16,
                 &camera.trig,
             ),
@@ -7328,6 +7708,15 @@ fn advance_game_frame<C: HostClock>(
                 .find(|(idx, _)| *idx == body_idx)
                 .map(|(_, m)| *m)
         });
+        if let Some(locals) = cockpit_locals {
+            let body_local = body_local_override.unwrap_or(MATRIX_IDENTITY_Q16);
+            let body_world = cmr_core::c3d_camera::matmul_q16(&body_local, &car_world);
+            camera_world =
+                cmr_core::cockpit_interior::cockpit_camera_world_447cf0(&body_world, car_id);
+            resources.set_cockpit_draw(Some((body_world, locals)));
+        } else {
+            resources.set_cockpit_draw(None);
+        }
         let car_world_offset = [
             car_world[12].wrapping_sub(curr_car_world[12]),
             car_world[13].wrapping_sub(curr_car_world[13]),
@@ -7369,36 +7758,117 @@ fn advance_game_frame<C: HostClock>(
             (config.image[0x10] & 0x40) != 0,
             session.sim_ticks(),
         );
+        let p2_car_pose = session.car_p2().map(|car_p2| {
+            let (_, h_world) = if session.is_four_wheel() {
+                four_wheel_render_pose(&car_p2)
+            } else {
+                (
+                    car_p2.heading,
+                    camera.car_world(car_p2.position, car_p2.heading),
+                )
+            };
+            (car_p2, car_model_world_q16(&h_world))
+        });
+        let ghost_pose = session.ghost_pose_at_current_tick();
         let world = resources.composite_ghost_car(
             world,
             &camera_world,
-            session.ghost_pose_at_current_tick().as_ref(),
+            p2_car_pose.as_ref().map(|(_, w)| w).or(ghost_pose.as_ref()),
+            p2_car_pose.is_some(),
         );
         // The HUD bar is queued after the quad and drawn over it unfaded.
         let world = match fade_step {
             FadeComposite::Quad(alpha) if quad_under_hud => world.under_black_quad(alpha),
             _ => world,
         };
-        // `DAT_00551ae4`: the school hides the HUD on some tasks.
-        if !show_hud {
-            return Ok(world);
-        }
+        let display_mode =
+            cmr_core::race_hud_plan::GameDisplayMode::from_config_byte(config.image[0x10]);
+        let classic_dial = !session.event().globals.school_d3ca88
+            && cmr_core::race_hud_plan::uses_classic_analog_dial(session.event().cfg.car_0b6);
         let pacenote_arrows = if (config.image[0x10] & 0x04) != 0 {
             session.pacenote_arrow_sprites()
         } else {
             Vec::new()
         };
-        compose_live_race_hud_with_countdown(
-            resources,
-            world,
-            hud_input,
-            Some(&checkpoint_hud),
-            session.hud_countdown(),
-            &pacenote_arrows,
-            cmr_core::race_hud_plan::GameDisplayMode::from_config_byte(config.image[0x10]),
-            !session.event().globals.school_d3ca88
-                && cmr_core::race_hud_plan::uses_classic_analog_dial(session.event().cfg.car_0b6),
-        )
+        let top_frame = if show_hud {
+            compose_live_race_hud_with_countdown(
+                resources,
+                world,
+                hud_input,
+                Some(&checkpoint_hud),
+                session.hud_countdown(),
+                &pacenote_arrows,
+                display_mode,
+                classic_dial,
+            )?
+        } else {
+            world
+        };
+        if let Some((car_p2, p2_world)) = p2_car_pose {
+            let (p2_heading, _) = if session.is_four_wheel() {
+                four_wheel_render_pose(&car_p2)
+            } else {
+                (
+                    car_p2.heading,
+                    camera.car_world(car_p2.position, car_p2.heading),
+                )
+            };
+            let p2_cam = camera.update_p2(p2_change_view, car_p2.position, p2_heading, false);
+            resources.set_cockpit_draw(None);
+            let p2_wheels = match (setup_800, resources.wheel_rig()) {
+                (Some(setup_800), Some(r2)) => r2.locals_interpolated_with_options(
+                    &car_p2,
+                    &car_p2,
+                    setup_800,
+                    false,
+                    rear_steer,
+                    no_ride_offset,
+                    wheel_modifiers,
+                    0x1_0000,
+                    &camera.trig,
+                ),
+                _ => Vec::new(),
+            };
+            let mut bottom_world = resources
+                .compose_with_posed_car(&p2_cam, Some(&p2_world), &p2_wheels)
+                .map(|rendered| rendered.frame)?;
+            bottom_world = resources.composite_sky_overlay(
+                bottom_world,
+                &p2_cam,
+                (config.image[0x10] & 0x40) != 0,
+                session.sim_ticks(),
+            );
+            bottom_world =
+                resources.composite_ghost_car(bottom_world, &p2_cam, Some(&car_world), true);
+            if let FadeComposite::Quad(alpha) = fade_step
+                && quad_under_hud
+            {
+                bottom_world = bottom_world.under_black_quad(alpha);
+            }
+            let bottom_frame = if show_hud {
+                let p2_hud_input = live_race_hud_inputs(
+                    car_p2,
+                    None,
+                    progress,
+                    resources.bundle.nodes().map_or(0, <[CatNode]>::len),
+                    session.stage_clock(),
+                );
+                compose_live_race_hud_with_countdown(
+                    resources,
+                    bottom_world,
+                    p2_hud_input,
+                    None,
+                    session.hud_countdown(),
+                    &[],
+                    display_mode,
+                    classic_dial,
+                )?
+            } else {
+                bottom_world
+            };
+            return Ok(stack_split_screen_vertical(top_frame, bottom_frame));
+        }
+        Ok(top_frame)
     })?;
     // The results director's cues: `FUN_00467ef0(0, 0, 1)` (FORWARD) on a
     // page change and `FUN_00467dd0` (UPDOWN) when the menu cursor moved;
@@ -7643,6 +8113,77 @@ fn compute_gamepad_rumble(
     ffb.tick(true, speed_q16, front_contact, max_slip, rough_surface)
 }
 
+/// Stack Player 1 (`top`) and Player 2 (`bottom`) viewports vertically into a
+/// horizontal split-screen frame (`DAT_00550c08 == 2`), separated by a 2px
+/// black divider line across the middle.
+fn stack_split_screen_vertical(
+    top: SoftwarePresentedFrame,
+    bottom: SoftwarePresentedFrame,
+) -> SoftwarePresentedFrame {
+    let extent = top.extent();
+    let w = usize::from(extent.width);
+    let h = usize::from(extent.height);
+    if w == 0 || h < 4 || bottom.extent() != extent {
+        return top;
+    }
+    let half_h = h / 2;
+    let top_idx = top.pixels();
+    let bot_idx = bottom.pixels();
+    let mut out_idx = vec![0u8; w * h];
+    for ry in 0..half_h.saturating_sub(1) {
+        let sy = (ry * h) / half_h;
+        out_idx[ry * w..(ry + 1) * w].copy_from_slice(&top_idx[sy * w..(sy + 1) * w]);
+    }
+    for ry in (half_h + 1)..h {
+        let sy = ((ry - half_h) * h) / half_h;
+        out_idx[ry * w..(ry + 1) * w].copy_from_slice(&bot_idx[sy * w..(sy + 1) * w]);
+    }
+    let palette = Box::new(*top.palette());
+    let has_rgba = top.rgba8().is_some() || bottom.rgba8().is_some();
+    let Ok(frame) =
+        SoftwarePresentedFrame::from_indexed(extent, out_idx.into_boxed_slice(), palette)
+    else {
+        return top;
+    };
+    if !has_rgba {
+        return frame;
+    }
+    let expand_rgba = |src: &SoftwarePresentedFrame| -> Vec<u8> {
+        if let Some(r) = src.rgba8() {
+            r.to_vec()
+        } else {
+            let pal = src.palette();
+            let mut buf = vec![0u8; w * h * 4];
+            for (i, &px) in src.pixels().iter().enumerate() {
+                let c = pal[usize::from(px)];
+                buf[i * 4] = c.red;
+                buf[i * 4 + 1] = c.green;
+                buf[i * 4 + 2] = c.blue;
+                buf[i * 4 + 3] = 255;
+            }
+            buf
+        }
+    };
+    let top_rgba = expand_rgba(&top);
+    let bot_rgba = expand_rgba(&bottom);
+    let row_bytes = w * 4;
+    let mut out_rgba = vec![0u8; row_bytes * h];
+    for px in 0..(w * h) {
+        out_rgba[px * 4 + 3] = 255;
+    }
+    for ry in 0..half_h.saturating_sub(1) {
+        let sy = (ry * h) / half_h;
+        out_rgba[ry * row_bytes..(ry + 1) * row_bytes]
+            .copy_from_slice(&top_rgba[sy * row_bytes..(sy + 1) * row_bytes]);
+    }
+    for ry in (half_h + 1)..h {
+        let sy = ((ry - half_h) * h) / half_h;
+        out_rgba[ry * row_bytes..(ry + 1) * row_bytes]
+            .copy_from_slice(&bot_rgba[sy * row_bytes..(sy + 1) * row_bytes]);
+    }
+    frame.with_rgba8(out_rgba.into_boxed_slice()).unwrap_or(top)
+}
+
 /// Compose an in-race sub-tick interpolated frame (`FUN_004a7c90` ->
 /// `FUN_00439ee0` -> `FUN_00435400`) at `alpha_q16` (`0..=0x1_0000`) between
 /// the previous and current 25 Hz simulation ticks without advancing any
@@ -7655,7 +8196,7 @@ fn compose_subtick_frame(
     alpha_q16: i32,
 ) -> Option<SoftwarePresentedFrame> {
     let snap = camera.subtick_snapshot.as_ref()?;
-    let camera_world = cmr_core::wheel_animation::interpolate_matrix_435400(
+    let mut camera_world = cmr_core::wheel_animation::interpolate_matrix_435400(
         &snap.prev_camera_world,
         &snap.curr_camera_world,
         alpha_q16,
@@ -7667,11 +8208,14 @@ fn compose_subtick_frame(
     );
     let rig = resources.wheel_rig();
     let wheels = match (snap.setup_800, rig) {
-        (Some(setup_800), Some(rig)) => rig.locals_interpolated(
+        (Some(setup_800), Some(rig)) => rig.locals_interpolated_with_options(
             &snap.prev_car,
             &snap.curr_car,
             setup_800,
             snap.steer_analog,
+            snap.rear_steer,
+            snap.no_ride_offset,
+            snap.wheel_modifiers,
             alpha_q16,
             &camera.trig,
         ),
@@ -7683,6 +8227,17 @@ fn compose_subtick_frame(
             .find(|(idx, _)| *idx == body_idx)
             .map(|(_, m)| *m)
     });
+    if let Some(locals) = snap.cockpit_locals {
+        let body_local = body_local_override.unwrap_or(MATRIX_IDENTITY_Q16);
+        let body_world = cmr_core::c3d_camera::matmul_q16(&body_local, &car_world);
+        camera_world = cmr_core::cockpit_interior::cockpit_camera_world_447cf0(
+            &body_world,
+            snap.wheel_modifiers.car_id,
+        );
+        resources.set_cockpit_draw(Some((body_world, locals)));
+    } else {
+        resources.set_cockpit_draw(None);
+    }
     let car_world_offset = [
         car_world[12].wrapping_sub(snap.curr_car_world[12]),
         car_world[13].wrapping_sub(snap.curr_car_world[13]),
@@ -7715,7 +8270,7 @@ fn compose_subtick_frame(
         snap.lens_flare_enabled,
         snap.twinkle_phase,
     );
-    world = resources.composite_ghost_car(world, &camera_world, snap.ghost_pose.as_ref());
+    world = resources.composite_ghost_car(world, &camera_world, snap.ghost_pose.as_ref(), false);
     if let FadeComposite::Quad(alpha) = snap.fade_step
         && snap.quad_under_hud
     {

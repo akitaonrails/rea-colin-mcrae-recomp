@@ -336,10 +336,10 @@ pub fn load_surface_bank(
                 _ => {}
             }
         }
-        for j in 0..count(SKI) {
+        for (j, slot_dst) in maps.ski[group].iter_mut().enumerate().take(count(SKI)) {
             let slot = waves.len() as u8;
             waves.push(format!("{group}_ski{j}.wav"));
-            maps.ski[group][j] = slot;
+            *slot_dst = slot;
             match group {
                 10 => alias_10.1 = slot,
                 30 => alias_30.1 = slot,

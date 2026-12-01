@@ -1097,6 +1097,86 @@ pub fn compose_root_c3d_indexed_copy_color_key(
     )
 }
 
+/// Pack 8-bit RGB `[r, g, b]` into a 16-bit D3D5 `R5G6B5` word.
+#[must_use]
+pub const fn pack_rgb565(rgb: [u8; 3]) -> u16 {
+    let r5 = (rgb[0] >> 3) as u16;
+    let g6 = (rgb[1] >> 2) as u16;
+    let b5 = (rgb[2] >> 3) as u16;
+    (r5 << 11) | (g6 << 5) | b5
+}
+
+/// Expand a 16-bit `R5G6B5` word back to 8-bit RGB `[r, g, b]` with bit replication.
+#[must_use]
+pub const fn unpack_rgb565(word: u16) -> [u8; 3] {
+    let r5 = ((word >> 11) & 0x1f) as u8;
+    let g6 = ((word >> 5) & 0x3f) as u8;
+    let b5 = (word & 0x1f) as u8;
+    [
+        (r5 << 3) | (r5 >> 2),
+        (g6 << 2) | (g6 >> 4),
+        (b5 << 3) | (b5 >> 2),
+    ]
+}
+
+/// Quantize 8-bit RGB through 16-bit `R5G6B5` render-target precision.
+#[must_use]
+pub const fn rgb565_quantize(rgb: [u8; 3]) -> [u8; 3] {
+    unpack_rgb565(pack_rgb565(rgb))
+}
+
+/// Opaque COPY composition writing both the 8-bit indexed oracle plane and, when
+/// provided, a 16-bit `R5G6B5`-quantized `rgba8` render-target plane using each
+/// texture's own embedded palette (`D3DDEVICEDESC` 16-bit Direct3D 5 parity).
+#[allow(clippy::too_many_arguments)]
+pub fn compose_root_c3d_indexed_and_rgb565(
+    batch: &SoftwareC3dPreparedCopyBatch,
+    texture: &SoftwareC3dSampledTexture,
+    depth: &mut SoftwareC3dDepthBuffer,
+    target_extent: [u16; 2],
+    target_pixels: &mut [u8],
+    mut target_rgba8: Option<&mut [u8]>,
+    active_palette: &[PaletteEntry; 256],
+    quantization: SoftwareC3dIndexedQuantization,
+    color_key: Option<u8>,
+) -> Result<SoftwareC3dFragmentOutcome, SoftwareC3dComposeError> {
+    validate_indexed_target(target_extent, target_pixels, depth.extent())?;
+    let tex_palette = texture.palette();
+    let palette_map = match quantization {
+        SoftwareC3dIndexedQuantization::NearestRgbL1LowestIndexNoDither => {
+            full_palette_manhattan_map(tex_palette, active_palette)
+        }
+    };
+    let mut tex_rgb565 = [[0_u8; 4]; 256];
+    for (idx, entry) in tex_palette.iter().enumerate() {
+        let [r, g, b] = rgb565_quantize([entry.red, entry.green, entry.blue]);
+        tex_rgb565[idx] = [r, g, b, 0xff];
+    }
+    let target_width = usize::from(target_extent[0]);
+    rasterize_fragments_with_color_key(
+        &batch.0,
+        TextureView {
+            extent: texture.extent(),
+            indices: texture.indices(),
+            palette_len: tex_palette.len(),
+        },
+        depth,
+        color_key,
+        |fragment| {
+            let [x, y] = fragment.position();
+            let target_index = usize::from(y) * target_width + usize::from(x);
+            let tex_idx = usize::from(fragment.texture_index());
+            target_pixels[target_index] = palette_map[tex_idx];
+            if let Some(rgba) = target_rgba8.as_deref_mut()
+                && let Some(px) = rgba.get_mut(target_index * 4..target_index * 4 + 4)
+            {
+                px.copy_from_slice(&tex_rgb565[tex_idx]);
+            }
+        },
+    )
+    .map_err(SoftwareC3dComposeError::Raster)
+}
+
 /// Copies sampled source indices directly into the indexed championship target.
 ///
 /// No palette lookup or RGB quantization occurs. The terminal owner may commit

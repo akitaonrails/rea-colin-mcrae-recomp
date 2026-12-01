@@ -626,9 +626,9 @@ impl ControlScreens {
         if key != 0 {
             let at = other + 0x34 + 4 * selected;
             let rejected = u32::from_le_bytes([img[at], img[at + 1], img[at + 2], img[at + 3]]);
-            for i in 0..8 {
-                if key == self.keys[i] {
-                    self.keys[i] = 0;
+            for entry in &mut self.keys {
+                if key == *entry {
+                    *entry = 0;
                     continue;
                 }
                 if key == rejected {
@@ -1096,15 +1096,12 @@ mod tests {
             true,
             &mut effects,
         );
-        for row in 0..4 {
+        for (row, item) in a.items.iter().enumerate().take(4) {
             assert!(
-                a.items[row].enabled,
+                item.enabled,
                 "analogue row {row} enabled for modern gamepad"
             );
-            assert_eq!(
-                a.items[row].value.value, 1,
-                "analogue row {row} defaults to ON"
-            );
+            assert_eq!(item.value.value, 1, "analogue row {row} defaults to ON");
         }
     }
 }

@@ -156,8 +156,13 @@ pub fn stage_rivals(
         slot[0xc] = (((slot[0xc] ^ index as u8) & 0xf) ^ slot[0xc]) & 0xef;
     }
     let mut player_slots = Vec::new();
-    for player in 0..input.players.min(2) as usize {
-        let slot = player_slot(input.player_cars[player], &times);
+    for (player, &car) in input
+        .player_cars
+        .iter()
+        .enumerate()
+        .take(input.players.min(2) as usize)
+    {
+        let slot = player_slot(car, &times);
         times[usize::from(slot)] = !(player as u32);
         let flag = &mut event.cfg.results_16c[usize::from(slot)][0xc];
         *flag = ((((*flag) ^ player as u8) & 0xf) ^ *flag) | 0x10;

@@ -728,6 +728,29 @@ pub fn apply_rev_limiter(rpm: Fixed16, redline: Fixed16) -> RevLimit {
     }
 }
 
+/// Tail of `FUN_004088c0` (`0x408eca..0x408f4c`): bounces `ctl.rpm_2e0` and
+/// `ctl.rpm_2e8` off `redline_15c - (shake_74c * 0.2)` when within `-0x28f`,
+/// and steps the 3-tick rev-limiter body-shake counter `car + 0x74c`.
+pub fn step_rev_limiter_bounce_408eca(
+    rpm_2e0: &mut i32,
+    rpm_2e8: &mut i32,
+    redline_15c: i32,
+    shake_74c: &mut i8,
+) {
+    let pull = ((i64::from(i32::from(*shake_74c) << 16) * 0x3333) >> 16) as i32;
+    let ceiling = redline_15c.wrapping_sub(pull);
+    if rpm_2e0.wrapping_sub(ceiling) >= -0x28f {
+        *rpm_2e0 = ceiling;
+        *rpm_2e8 = ceiling;
+        if *shake_74c == 0 {
+            *shake_74c = 3;
+        }
+    }
+    if *shake_74c != 0 {
+        *shake_74c = shake_74c.wrapping_sub(1);
+    }
+}
+
 /// Recovered engine torque (`FUN_0040ce40`):
 /// `throttle * max_torque - eng_brake * rpm^2`.
 pub fn engine_torque(

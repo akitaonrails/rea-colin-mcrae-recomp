@@ -152,6 +152,44 @@ impl Controls {
             raw_gear_command_314: decoded.actuators.gear as i8,
         }
     }
+
+    /// Convert per-tick [`Controls`] into [`crate::replay::ReplayActuators`] for
+    /// `.SSR` / `.RSP` RLE serialization (`FUN_0046cd70` / `FUN_0046d8f0`).
+    #[must_use]
+    pub fn to_replay_actuators(&self) -> crate::replay::ReplayActuators {
+        let steer = if self.raw_steer.analog_410 {
+            self.raw_steer.left_2fc.max(0)
+        } else {
+            i32::from(self.raw_steer.left_2fc != 0)
+        };
+        let steer_alternate = if self.raw_steer.analog_410 {
+            self.raw_steer.right_300.max(0)
+        } else {
+            i32::from(self.raw_steer.right_300 != 0)
+        };
+        let throttle = if self.raw_pedals.throttle_analog_414 {
+            self.raw_pedals.throttle_304.max(0)
+        } else {
+            i32::from(self.raw_pedals.throttle_304 != 0)
+        };
+        let brake = if self.raw_pedals.brake_analog_418 {
+            self.raw_pedals.brake_308.max(0)
+        } else {
+            i32::from(self.raw_pedals.brake_308 != 0)
+        };
+        crate::replay::ReplayActuators {
+            steer,
+            steer_alternate,
+            throttle,
+            brake,
+            handbrake: self.handbrake,
+            flag_310: false,
+            gear: i32::from(self.raw_gear_command_314.clamp(-1, 2)),
+            analog_steer: self.raw_steer.analog_410,
+            analog_throttle: self.raw_pedals.throttle_analog_414,
+            analog_brake: self.raw_pedals.brake_analog_418,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -503,12 +541,22 @@ pub fn populate_compiled_four_wheel_constants(
     wheel.angular.momentum.moment_scale = Fixed16::from_raw(constants.state_word_48);
     let [x, y, z] = constants.inertia_50_54_58.map(Fixed16::from_raw);
     wheel.angular.momentum.inertia_scale = Vec3::new(x, y, z);
+    let [rate_150, rate_174, rate_17c, rate_188] =
+        crate::vehicle_dynamics::scale_contact_response_words(
+            [
+                Fixed16::from_raw(constants.control_word_150),
+                Fixed16::from_raw(constants.control_word_174),
+                Fixed16::from_raw(constants.control_word_17c),
+                Fixed16::from_raw(constants.control_word_188),
+            ],
+            SOLVER_GLOBAL_CONSTANTS.time_step,
+        );
     wheel.pedal_response = PedalResponseParams {
         throttle_max_148: constants.control_word_148,
-        throttle_rate_150: constants.control_word_150,
+        throttle_rate_150: rate_150.raw(),
         brake_max_16c: constants.control_word_16c,
-        brake_rate_174: constants.control_word_174,
-        handbrake_rate_17c: constants.control_word_17c,
+        brake_rate_174: rate_174.raw(),
+        handbrake_rate_17c: rate_17c.raw(),
         handbrake_max_184: constants.control_word_184,
     };
     wheel.driven_smoothing.mode_408 = constants.control_word_408;
@@ -518,7 +566,7 @@ pub fn populate_compiled_four_wheel_constants(
     wheel.driven_smoothing.scalars.response_160 = constants.control_word_160;
     // The steering slew multiplies its rate by `DAT_004eac6c`.
     wheel.steering.time_step = SOLVER_GLOBAL_CONSTANTS.time_step.raw();
-    wheel.steering.centering_188 = constants.control_word_188;
+    wheel.steering.centering_188 = rate_188.raw();
     wheel.steering.max_angle_3e4 = constants.control_u16_3e4 as i16;
     wheel.steering.flags_440 = constants.control_byte_440;
     wheel.engine_smoothing.redline_15c = constants.control_word_15c;
@@ -640,6 +688,8 @@ pub struct FourWheelState {
     pub upright_404: bool,
     /// Resting flag at `state+0x700`, written by the integrator each tick.
     pub resting_700: bool,
+    /// Rev-limiter engine bounce & Node-5 shake counter (`car +0x74c`, `0x408eca..0x408f4c`).
+    pub limiter_shake_74c: i8,
     /// The basis the mechanics driver copies to `+0x27c` at the start of the
     /// tick; the ground pass restores it for a resting, aligned car.
     pub start_basis_27c: [Vec3; 3],
@@ -1091,6 +1141,7 @@ impl CarState {
                 gearbox: GearboxState::ZERO,
                 upright_404: false,
                 resting_700: false,
+                limiter_shake_74c: 0,
                 start_basis_27c: [Vec3::ZERO; 3],
                 wheel_terms: WheelSurfaceTerms {
                     term_278: [0; 4],
@@ -1205,8 +1256,8 @@ impl CarState {
             force: p_i32(0x534 + w * 4),
             wheel_speed: c_i32(0x2a8 + w * 4),
         });
-        for w in 0..4 {
-            wheel.second[w].ratio_at_3b0 = c_i32(0x3b0 + w * 4);
+        for (w, sec) in wheel.second.iter_mut().enumerate() {
+            sec.ratio_at_3b0 = c_i32(0x3b0 + w * 4);
         }
         wheel.smoothed_wheel_speeds = std::array::from_fn(|w| c_i32(0x2b8 + w * 4));
         wheel.contact_updates = std::array::from_fn(|i| p_vec3(0x45c + i * 12));
@@ -1245,6 +1296,7 @@ impl CarState {
         };
         wheel.upright_404 = c_i32(0x404) != 0;
         wheel.resting_700 = p_i32(0x700) != 0;
+        wheel.limiter_shake_74c = phys[0x74c] as i8;
         wheel.start_basis_27c = [p_vec3(0x27c), p_vec3(0x288), p_vec3(0x294)];
         wheel.wheel_terms = WheelSurfaceTerms {
             term_278: std::array::from_fn(|w| c_i32(0x278 + w * 4)),
@@ -1338,6 +1390,267 @@ impl CarState {
             reach_20: p_i32(0x20),
             radius_44: p_i32(0x44),
         });
+    }
+
+    /// Populate a `0x151ec`-byte Region-A initial-state seed block (`FUN_0046d370`)
+    /// from this [`CarState`], symmetric with [`Self::seed_from_replay_region_a_46d460`].
+    pub fn write_to_replay_region_a_46d370(
+        &self,
+        region_a: &mut [u8; crate::replay::REPLAY_INITIAL_STATE_BYTES],
+    ) {
+        let ctl_base = crate::replay::REPLAY_CONTROL_OFFSET;
+        let phys_base = crate::replay::REPLAY_PHYSICS_OFFSET;
+        let set_i32 = |buf: &mut [u8], off: usize, val: i32| {
+            buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        let set_i16 = |buf: &mut [u8], off: usize, val: i16| {
+            buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        };
+        let set_u16 = |buf: &mut [u8], off: usize, val: u16| {
+            buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        };
+        let set_vec3 = |buf: &mut [u8], off: usize, v: Vec3| {
+            set_i32(buf, off, v.x.raw());
+            set_i32(buf, off + 4, v.y.raw());
+            set_i32(buf, off + 8, v.z.raw());
+        };
+
+        {
+            let phys = &mut region_a[phys_base..phys_base + crate::replay::REPLAY_PHYSICS_BYTES];
+            set_vec3(phys, 0xc8, self.position);
+            set_vec3(phys, 0xd4, self.velocity);
+            set_vec3(phys, 0x258, self.motion.basis[0]);
+            set_vec3(phys, 0x264, self.motion.basis[1]);
+            set_vec3(phys, 0x270, self.motion.basis[2]);
+            set_vec3(phys, 0x324, self.motion.projection_axis);
+            set_vec3(phys, 0xf0, self.motion.angular_velocity);
+            set_vec3(phys, 0x3d8, self.motion.moment);
+            set_vec3(phys, 0x2c, self.motion.compiled_half_words);
+            set_vec3(phys, 0x5d4, self.motion.lane_source_s);
+            for (i, &flag) in self.motion.contact_distance_flags.iter().enumerate() {
+                set_i32(phys, 0x68c + i * 4, i32::from(flag));
+            }
+            set_i32(phys, 0x674, self.motion.contact_count_674);
+            set_i32(
+                phys,
+                0x638,
+                self.motion.upper_hull_deformation.scale_638.raw(),
+            );
+            set_i32(
+                phys,
+                0x63c,
+                self.motion.upper_hull_deformation.scale_63c.raw(),
+            );
+            set_i32(
+                phys,
+                0x640,
+                self.motion.upper_hull_deformation.scale_640.raw(),
+            );
+            set_vec3(phys, 0x3cc, self.collision.pending_linear_3cc);
+            set_i32(phys, 0x680, i32::from(self.collision.response_state_680));
+            set_i32(phys, 0x688, i32::from(self.collision.recovery_latch_688));
+            set_vec3(phys, 0xbc, self.collision.out_of_control_axis_bc);
+
+            let wheel = &self.four_wheel;
+            for w in 0..4 {
+                set_i32(phys, 0x534 + w * 4, wheel.first[w].force);
+                set_i32(phys, 0x55c + w * 4, wheel.wheels.compression_55c[w]);
+                set_i32(phys, 0x56c + w * 4, wheel.wheels.eased_56c[w]);
+                set_u16(phys, 0x57c + w * 2, wheel.wheels.vibration_57c[w]);
+                set_i32(phys, 0x584 + w * 4, wheel.wheels.bounce_584[w]);
+                set_i32(phys, 0x594 + w * 4, wheel.wheels.travel_594[w]);
+                set_i32(phys, 0x654 + w * 4, wheel.wheels.wheel_load_654[w]);
+                set_u16(phys, 0x604 + w * 2, wheel.wheels.wobble_phase_604[w]);
+                set_i32(phys, 0x5e4 + w * 8, wheel.wheels.wobble_5e4[w][0]);
+                set_i32(phys, 0x5e8 + w * 8, wheel.wheels.wobble_5e4[w][1]);
+            }
+            for i in 0..8 {
+                set_vec3(phys, 0x45c + i * 12, wheel.contact_updates[i]);
+                set_vec3(phys, 0x3fc + i * 12, wheel.support_3fc[i]);
+                set_vec3(phys, 0x4bc + i * 12, wheel.contact_vectors_4bc[i]);
+            }
+            set_i32(phys, 0xec, wheel.speed_ec);
+            set_i32(phys, 0x530, wheel.engine_force_530);
+            set_i32(phys, 0x6e8, wheel.idle_6e8);
+            set_i16(phys, 0x6ec, wheel.idle_countdown_6ec);
+            set_i32(phys, 0x700, i32::from(wheel.resting_700));
+            phys[0x74c] = wheel.limiter_shake_74c as u8;
+            set_vec3(phys, 0x27c, wheel.start_basis_27c[0]);
+            set_vec3(phys, 0x288, wheel.start_basis_27c[1]);
+            set_vec3(phys, 0x294, wheel.start_basis_27c[2]);
+            set_u16(phys, 0x734, wheel.rollover.slope_ticks_734);
+            set_i32(phys, 0x610, wheel.rollover.roll_610);
+            set_i16(phys, 0x614, wheel.rollover.roll_ticks_614);
+            set_i16(phys, 0x60c, wheel.rollover.roll_angle_60c);
+            set_vec3(phys, 0x330, wheel.previous_normal_330);
+            set_vec3(phys, 0xe0, wheel.prior_velocity_e0);
+            set_vec3(phys, 0x3e4, wheel.saved_position_3e4);
+            set_i32(phys, 0x6dc, i32::from(wheel.barrier_contact_6dc));
+            set_i32(
+                phys,
+                0x6e0,
+                i32::from(wheel.trigger_walk.previous_contact_6e0),
+            );
+            set_i16(phys, 0x75c, wheel.trigger_walk.penalty_timer_75c);
+            if let Some(g) = &self.ground {
+                for i in 0..8 {
+                    set_i32(phys, 0xfc + i * 12, g.probes[i][0]);
+                    set_i32(phys, 0x100 + i * 12, g.probes[i][1]);
+                    set_i32(phys, 0x104 + i * 12, g.probes[i][2]);
+                    set_i32(phys, 0x33c + i * 12, g.lanes.output_vectors[i][0]);
+                    set_i32(phys, 0x340 + i * 12, g.lanes.output_vectors[i][1]);
+                    set_i32(phys, 0x344 + i * 12, g.lanes.output_vectors[i][2]);
+                    set_i32(phys, 0x2e4 + i * 4, g.lanes.lane_words[i]);
+                    set_i32(phys, 0x618 + i * 4, g.lanes.accumulator_words[i]);
+                    phys[0x73a + i] = g.thresholds.flags_73a[i];
+                    phys[0x744 + i] = g.thresholds.indices_744[i];
+                }
+                set_i32(phys, 0x67c, g.lanes.latch_67c);
+                phys[0x742] = g.thresholds.count_742;
+                phys[0x743] = g.thresholds.flag_743;
+                set_i32(phys, 0x648, g.wheel_reach_648_644[0]);
+                set_i32(phys, 0x644, g.wheel_reach_648_644[1]);
+                set_i32(phys, 0x20, g.reach_20);
+                set_i32(phys, 0x44, g.radius_44);
+            }
+        }
+
+        {
+            let ctl = &mut region_a[ctl_base..ctl_base + crate::replay::REPLAY_CONTROL_BYTES];
+            let wheel = &self.four_wheel;
+            for w in 0..4 {
+                set_i32(ctl, 0x2a8 + w * 4, wheel.first[w].wheel_speed);
+                set_i32(ctl, 0x3b0 + w * 4, wheel.second[w].ratio_at_3b0);
+                set_i32(ctl, 0x2b8 + w * 4, wheel.smoothed_wheel_speeds[w]);
+                set_i32(ctl, 0x278 + w * 4, wheel.wheel_terms.term_278[w]);
+                set_i32(ctl, 0x288 + w * 4, wheel.wheel_terms.term_288[w]);
+                set_i32(ctl, 0x298 + w * 4, wheel.wheel_terms.term_298[w]);
+                set_i32(ctl, 0x3c0 + w * 4, wheel.lateral_dot_3c0[w]);
+                set_vec3(ctl, 0x380 + w * 12, wheel.head_vectors_380[w]);
+                set_i32(ctl, 0xc8 + w * 4, wheel.wheels.corner_roll_c8[w]);
+            }
+            ctl[0x43b] = wheel.residual_enable;
+            set_i32(ctl, 0x2e0, wheel.engine_2e0);
+            set_i32(ctl, 0x2e8, wheel.engine_speed_2e8);
+            set_i32(ctl, 0x444, i32::from(wheel.limiter_444));
+            set_i32(ctl, 0x448, wheel.limiter_cut_448);
+            set_i32(ctl, 0x2d8, wheel.pedals.response_2d8);
+            set_i32(ctl, 0x2dc, wheel.pedals.throttle_ramp_2dc);
+            set_i32(ctl, 0x2ec, wheel.pedals.brake_response_2ec);
+            set_i32(ctl, 0x2f0, wheel.pedals.brake_ramp_2f0);
+            set_i32(ctl, 0x2f4, wheel.pedals.handbrake_torque_2f4);
+            set_i32(ctl, 0x2f8, wheel.pedals.handbrake_ramp_2f8);
+            set_i32(ctl, 0x318, wheel.steering.position_318);
+            set_i32(ctl, 0x114, wheel.steering.direction_114);
+            set_i16(ctl, 0x3e0, wheel.steering.angle_3e0);
+            set_i16(ctl, 0x3e2, wheel.steering.target_3e2);
+            ctl[0x43a] = wheel.gearbox.gear_43a as u8;
+            ctl[0x43f] = wheel.gearbox.target_43f as u8;
+            set_i32(ctl, 0x40c, i32::from(wheel.gearbox.shift_40c));
+            ctl[0x441] = wheel.gearbox.cooldown_441 as u8;
+            ctl[0x442] = wheel.gearbox.last_direction_442;
+            ctl[0x443] = wheel.gearbox.skip_443 as u8;
+            set_i32(ctl, 0x408, i32::from(wheel.gearbox.reverse_mode_408));
+            set_i32(ctl, 0x420, i32::from(wheel.gearbox.upshift_hint_420));
+            set_i32(ctl, 0x404, i32::from(wheel.upright_404));
+            set_i32(ctl, 0x88, wheel.wheels.roll_state_88[0]);
+            set_i32(ctl, 0x8c, wheel.wheels.roll_state_88[1]);
+            set_i32(ctl, 0x90, wheel.wheels.roll_state_88[2]);
+            if let Some(g) = &self.ground {
+                for i in 0..8 {
+                    set_i16(ctl, 0x3d0 + i * 2, g.lanes.handles[i]);
+                    set_u16(ctl, 0x42a + i * 2, g.lanes.type_words[i]);
+                }
+            }
+        }
+    }
+
+    /// Build [`crate::car_vs_car_collision::CarVsCarState`] for `FUN_00442740`.
+    #[must_use]
+    pub fn to_car_vs_car_state(
+        &self,
+        previous_center_xz: PreviousCarXz,
+        mass_48: i32,
+        active_cells_750: [i16; 4],
+        car_type_738: i8,
+    ) -> crate::car_vs_car_collision::CarVsCarState {
+        let raw_v = |v: Vec3| [v.x.raw(), v.y.raw(), v.z.raw()];
+        let basis_rows = [
+            raw_v(self.motion.basis[0]),
+            raw_v(self.motion.basis[1]),
+            raw_v(self.motion.basis[2]),
+        ];
+        let half_extents = Vec3::new(
+            if self.motion.compiled_half_words.x.raw() > 0 {
+                self.motion.compiled_half_words.x
+            } else {
+                Fixed16::from_raw(0x2_0000)
+            },
+            if self.motion.compiled_half_words.y.raw() > 0 {
+                self.motion.compiled_half_words.y
+            } else {
+                Fixed16::from_raw(0x0_b000)
+            },
+            if self.motion.compiled_half_words.z.raw() > 0 {
+                self.motion.compiled_half_words.z
+            } else {
+                Fixed16::from_raw(0x0_e000)
+            },
+        );
+        let hull = crate::live_static_collision_car_frame::build_live_car_hull(
+            self.position,
+            self.motion.basis,
+            half_extents,
+        );
+        let deformed = crate::live_static_collision_car_frame::apply_upper_hull_deformation(
+            hull,
+            self.motion
+                .upper_hull_deformation
+                .bind(self.motion.basis[0], self.motion.basis[2]),
+        );
+        let radius_44 = self.ground.map_or(0x2_8000, |g| {
+            if g.radius_44 > 0 {
+                g.radius_44
+            } else {
+                0x2_8000
+            }
+        });
+        crate::car_vs_car_collision::CarVsCarState {
+            position_c8: raw_v(self.position),
+            previous_xz_3e4: [previous_center_xz.x.raw(), previous_center_xz.z.raw()],
+            velocity_d4: raw_v(self.velocity),
+            hull_points_fc: deformed.map(raw_v),
+            radius_44,
+            mass_48: if mass_48 > 0 { mass_48 } else { 1200 << 16 },
+            contact_limits_2c: raw_v(half_extents),
+            axis_258: basis_rows[0],
+            axis_264: basis_rows[1],
+            basis_2a0: basis_rows,
+            linear_correction_3cc: raw_v(self.collision.pending_linear_3cc),
+            angular_correction_3d8: raw_v(self.motion.moment),
+            contact_3f0: self.four_wheel.barrier_impact_3f0,
+            opponent_hit_6e4: false,
+            car_type_738,
+            car_subtype_739: 0,
+            flag_743: self.ground.map_or(0, |g| g.thresholds.flag_743),
+            active_cells_750,
+        }
+    }
+
+    /// Write depenetrated position and accumulated `+0x3cc`/`+0x3d8`/`+0x3f0`
+    /// corrections back from `FUN_00442740`.
+    pub fn apply_car_vs_car_state(&mut self, state: &crate::car_vs_car_collision::CarVsCarState) {
+        let to_v = |r: [i32; 3]| {
+            Vec3::new(
+                Fixed16::from_raw(r[0]),
+                Fixed16::from_raw(r[1]),
+                Fixed16::from_raw(r[2]),
+            )
+        };
+        self.position = to_v(state.position_c8);
+        self.collision.pending_linear_3cc = to_v(state.linear_correction_3cc);
+        self.motion.moment = to_v(state.angular_correction_3d8);
+        self.four_wheel.barrier_impact_3f0 = state.contact_3f0;
     }
 }
 
@@ -2602,6 +2915,10 @@ impl RaceState {
                         scale_52c: scale_52c.raw(),
                         upright_404: self.car.four_wheel.upright_404,
                         resting_700: self.car.four_wheel.resting_700,
+                        gear_kick_74c: self.car.four_wheel.limiter_shake_74c,
+                        gear_active: first[0].gear_ratio != 0,
+                        time_step_4eac6c: 0x1_000b,
+                        trig: Some(&self.trig),
                         constants: wheel.suspension,
                     },
                 );
@@ -3047,6 +3364,14 @@ impl RaceState {
                 ..wheel.engine_smoothing
             });
             self.car.four_wheel.engine_speed_2e8 = engine.speed_2e8;
+        }
+        if compiled_live_path && driven_smoothing.scalars.redline_15c > 0 {
+            crate::drivetrain::step_rev_limiter_bounce_408eca(
+                &mut self.car.four_wheel.engine_2e0,
+                &mut self.car.four_wheel.engine_speed_2e8,
+                driven_smoothing.scalars.redline_15c,
+                &mut self.car.four_wheel.limiter_shake_74c,
+            );
         }
         self.finish_mechanics_tick();
         sample.car = self.car;

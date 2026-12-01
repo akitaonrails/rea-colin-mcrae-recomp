@@ -2,6 +2,42 @@
 
 All notable user-visible changes to this project are documented here.
 
+## [0.1.9] - 2026-12-01
+
+### Added
+
+- **3D driver-seat cockpit interiors (`Interiors/*.C3D`, Camera Mode 3)**:
+  reconstructed `FUN_004447d0`, `FUN_00445390`, `FUN_00445f70`, `FUN_004469c0`,
+  and `FUN_00447cf0` across all 14 cars with animated steering wheel rotation,
+  RHD/LHD driver arm rim tracking, 4-state gear-shift and handbrake reach,
+  30-step wet-weather windshield wiper sweeps, and `0.1 m` near-clip projection
+  at native 4:3 or widescreen HD/4K resolutions.
+- **25 Hz Unicorn x86 differential lockstep oracle (`scripts/unicorn_oracle.py`)**:
+  runs canonical EU `Rally.exe` (`0eb6ea96…`) in Unicorn Engine alongside
+  `cmr-core` over 600 closed-loop ticks with 0-LSB Q16.16 error, plus
+  `scripts/check-no-drift.py` CI enforcement.
+- **True 16-bit `RGB565` (`R5G6B5`) software compositor**: preserves per-texture
+  256-color palettes and 5-6-5 translucent blends across shadows, skid marks,
+  dust/smoke sprites, lamp flares, night pools, and cockpit overlays while
+  retaining the deterministic 8-bit indexed plane.
+- **Native `.SSR` stage replay export, `SoftwareAviBackend`, `SDL_Haptic` FFB & 2-player split-screen**:
+  auto-saves `116,574`-byte `.SSR` single-frame replays (`FUN_0046de00`) under
+  `save/` at stage finish, adds pure-Rust 8-bit `CRAM`/`msvc` `.avi` decoding
+  (`cmr-video::avi_player::SoftwareAviBackend`), routes `FfbRumbleMixer` to
+  `SDL_Haptic` USB wheels/joysticks alongside SDL3 gamepad rumble, reconstructs
+  `FUN_00439ee0` car-scale, hovercraft wheel-fold, and narrow studded snow-tyre
+  pose modifiers, and wires 2-player horizontal split-screen (`F2` in-race
+  toggle, Player 2 keyboard controls `FUN_0041b110`, and `FUN_00442740`
+  car-vs-car OBB collision).
+
+### Fixed
+
+- **25× body-roll timestep damping bug (`FUN_00415cc0` / `FUN_00416760`)**:
+  `DAT_004eac6c` at 25 Hz is `0x1000b` (`~1.0`), not `0xa3d` (`0.04`); restoring
+  the exact binary constant fixes sluggish body-roll damping and weight transfer,
+  alongside rev-limiter RPM bounce (`0x408eca..0x408f4c`) and Node-5 roll shake
+  (`0x417ac5..0x417ca7`).
+
 ## [0.1.8] - 2026-11-23
 
 ### Added

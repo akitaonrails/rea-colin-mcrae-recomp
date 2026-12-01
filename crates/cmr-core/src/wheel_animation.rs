@@ -162,7 +162,7 @@ pub struct SuspensionConstants {
 
 /// What `FUN_00416760` reads during the live force pass (`0x407f59`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BodyRollInput {
+pub struct BodyRollInput<'a> {
     pub velocity_d4: Vec3,
     pub prior_velocity_e0: Vec3,
     pub start_basis_27c: [Vec3; 3],
@@ -173,14 +173,22 @@ pub struct BodyRollInput {
     pub scale_52c: i32,
     pub upright_404: bool,
     pub resting_700: bool,
+    /// `car +0x74c` rev-limiter/torque roll-shake counter (`0x417aca..0x417b18`).
+    pub gear_kick_74c: i8,
+    /// `ctl +0x1d0 + gear*4 != 0` (`0x417adc..0x417aea`: non-neutral gear).
+    pub gear_active: bool,
+    /// `DAT_004eac6c` timestep factor (`0x416a70` / `0x417388`: `0x1_000b` at 25 Hz after `FUN_00415cc0(0x19_0000)`).
+    pub time_step_4eac6c: i32,
+    /// 4096-entry Q16.16 sine table (`0x82d380`) for `0x417b24..0x417ca7` Z-axis roll kick.
+    pub trig: Option<&'a [i32]>,
     pub constants: SuspensionConstants,
 }
 
 /// `FUN_00416760` (`0x416760..0x417ce7`): steps the dynamic body roll/pitch/heave
 /// vector `ctl +0x88..+0x90`, computes the four corner roll displacements
-/// `ctl +0xc8..+0xd4`, and updates `car +0x654..+0x660` (`wheel_load_654`) via
-/// `FUN_00417cf0`.
-pub fn step_body_roll_416760(state: &mut WheelAnimationState, input: &BodyRollInput) {
+/// `ctl +0xc8..+0xd4`, updates Node-5 visual roll/heave/limiter-twist, and
+/// updates `car +0x654..+0x660` (`wheel_load_654`) via `FUN_00417cf0`.
+pub fn step_body_roll_416760(state: &mut WheelAnimationState, input: &BodyRollInput<'_>) {
     let ctl = input.constants;
     let r0 = raw(input.start_basis_27c[0]);
     let r1 = raw(input.start_basis_27c[1]);
@@ -250,7 +258,7 @@ pub fn step_body_roll_416760(state: &mut WheelAnimationState, input: &BodyRollIn
         local_delta[1].wrapping_add(damping_vec[1]),
         local_delta[2].wrapping_add(damping_vec[2]),
     ];
-    let dt_scale = q(0xa3d, 0x1_3333);
+    let dt_scale = q(input.time_step_4eac6c, 0x1_3333);
     let mut step = [
         q(raw_step[0], dt_scale),
         q(raw_step[1], dt_scale),
@@ -379,6 +387,21 @@ pub fn step_body_roll_416760(state: &mut WheelAnimationState, input: &BodyRollIn
         q(state.visual_roll_state_130[1], ctl.heave_scale_e4),
         ctl.heave_limit_dc,
     );
+
+    // `0x417ac5..0x417ca7`: rev-limiter / engine-torque longitudinal Z-axis shake
+    // (`car +0x74c`) rotated onto `[ctl +0x00]` (`visual_roll_rows`).
+    if input.gear_kick_74c != 0
+        && input.gear_active
+        && let Some(trig) = input.trig
+    {
+        let raw_angle = q(i32::from(input.gear_kick_74c) << 16, 0x3333);
+        let bam = ftol(f64::from(raw_angle) * ANGLE_SCALE);
+        if let Some(rot) = axis_angle_matrix(vec([0, 0, 0x1_0000]), bam, trig) {
+            for row in &mut state.visual_roll_rows {
+                *row = raw(normalize(transform_by_matrix(vec(*row), &rot)));
+            }
+        }
+    }
 
     state.wheel_load_654 = compute_wheel_loads_417cf0(
         input.mass_48,
@@ -788,6 +811,25 @@ pub fn rotate_node_rows(rows: [Vec3; 3], angles: [i16; 3], trig: &[i32]) -> Opti
     Some([r0, r1, r2])
 }
 
+/// Per-car narrow snow-tyre lateral track offset table at `0x4ee41c` (`14` cars, Q16.16).
+/// Applied at `0x43aae1..0x43ab12` and `0x43ac5a..0x43acef` when `car +0x758 == 3`
+/// (Sweden studded narrow snow tyres).
+pub const NARROW_WHEEL_TRACK_OFFSET_4EE41C: [i32; 14] = [
+    0x2666, 0x251e, 0x2147, 0x1c28, 0x220c, 0x21ca, 0x2666, 0x1d70, 0x23d7, 0x2147, 0x2666, 0x2666,
+    0x2e14, 0x2560,
+];
+
+/// Optional `FUN_00439ee0` wheel/car pose modifiers (`0x43a1f1..0x43ad50`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WheelPoseModifiers {
+    /// `cfg[0x26] & 0x02`: Hovercraft cheat (`0x43a97b..0x43aa4d`, `0x43ac39`).
+    pub hovercraft_fold: bool,
+    /// `car +0x758 == 3`: Narrow studded snow tyres (`0x43aae1..0x43ab12`, `0x43ac5a..0x43acef`).
+    pub narrow_snow_tyres: bool,
+    /// `car +0x739`: Car model ID `0..14` indexing `NARROW_WHEEL_TRACK_OFFSET_4EE41C`.
+    pub car_id: u8,
+}
+
 /// What the wheel pose reads besides the animation words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WheelPoseInput {
@@ -808,15 +850,61 @@ pub struct WheelPoseInput {
     pub no_ride_offset: bool,
 }
 
-/// One wheel node's local matrix (rows, translation at `[12..15]`), as
-/// `FUN_00439ee0` poses it.
+/// `0x43a1f1..0x43a4b4`: Car-scale cheat (`cfg[0x25] & 0x04`) scaling rows `0..2` of
+/// `[car +0x00]` / `[car +0x08]` by `scale = q(factor_q16, 0x8000) + 0x8000` and
+/// shifting `matrix[13]` (`+0xc8`) by `q(half_height_30, scale - 0x8000)`.
 #[must_use]
-pub fn wheel_pose(
+pub fn apply_car_scale_pose_43a205(
+    matrix: &[i32; 16],
+    factor_q16: i32,
+    half_height_30: i32,
+) -> [i32; 16] {
+    let scale = q(factor_q16, 0x8000).wrapping_add(0x8000);
+    let mut out = *matrix;
+    for base in [0, 4, 8] {
+        out[base] = q(out[base], scale);
+        out[base + 1] = q(out[base + 1], scale);
+        out[base + 2] = q(out[base + 2], scale);
+    }
+    let y_shift = q(half_height_30, scale.wrapping_sub(0x8000));
+    out[13] = out[13].wrapping_add(y_shift);
+    out
+}
+
+/// One wheel node's local matrix (rows, translation at `[12..15]`), as
+/// `FUN_00439ee0` poses it with optional hovercraft / narrow-snow-tyre modifiers.
+#[must_use]
+pub fn wheel_pose_with_modifiers(
     state: &WheelAnimationState,
     input: &WheelPoseInput,
+    modifiers: WheelPoseModifiers,
     wheel: usize,
     trig: &[i32],
 ) -> Option<[i32; 16]> {
+    if modifiers.hovercraft_fold {
+        // `0x43a97b..0x43aa4d`: fold all 4 wheels horizontally (`0x400` = 90 deg BAM
+        // when `bounce_584[0] >= 0`, or interpolated deploy angle when `< 0`).
+        let fold_word = state.bounce_584[0];
+        let fold_angle = if fold_word >= 0 {
+            0x400_i16
+        } else {
+            let deploy = 0x1_0000_i32.wrapping_sub(q(fold_word, -0x2_0000));
+            ftol(f64::from(q(deploy, 0x5a_0000)) * ANGLE_SCALE)
+        };
+        let yaw = if wheel == 1 || wheel == 3 {
+            0x800_i16
+        } else {
+            0_i16
+        };
+        let rows = rotate_node_rows(input.rest_rows[wheel], [fold_angle, yaw, 0], trig)?;
+        let [r0, r1, r2] = rows.map(raw);
+        let rest = input.rest_translation[wheel];
+        return Some([
+            r0[0], r0[1], r0[2], 0, r1[0], r1[1], r1[2], 0, r2[0], r2[1], r2[2], 0, rest[0],
+            rest[1], rest[2], 0x1_0000,
+        ]);
+    }
+
     let camber = ftol(f64::from(q(input.setup_800[wheel], 0x5_0000)) * ANGLE_SCALE);
     let steered = if input.rear_steer {
         wheel >= 2
@@ -843,17 +931,49 @@ pub fn wheel_pose(
     let rest = input.rest_translation[wheel];
     let wobble = state.wobble_5e4[wheel];
     let x = rest[0].wrapping_add(wobble[0]);
+    let bounce = if modifiers.hovercraft_fold {
+        0
+    } else {
+        state.bounce_584[wheel]
+    };
     let y = rest[1]
         .wrapping_add(state.eased_56c[wheel])
         .wrapping_add(state.compression_55c[wheel])
         .wrapping_add(ride)
-        .wrapping_add(state.bounce_584[wheel])
+        .wrapping_add(bounce)
         .wrapping_add(wobble[1]);
-    let z = rest[2];
-    let [r0, r1, r2] = rows.map(raw);
+    let mut z = rest[2];
+    let [r0, r1, mut r2] = rows.map(raw);
+    if modifiers.narrow_snow_tyres {
+        // `0x43aae1..0x43ab12` & `0x43ac5a..0x43acef`: halve wheel width row2 (`0x8000`)
+        // and offset lateral Z track by `+-q(table_4ee41c[car_id], 0x8000)`.
+        r2 = [q(r2[0], 0x8000), q(r2[1], 0x8000), q(r2[2], 0x8000)];
+        let track_base = NARROW_WHEEL_TRACK_OFFSET_4EE41C
+            .get(usize::from(modifiers.car_id))
+            .copied()
+            .unwrap_or(NARROW_WHEEL_TRACK_OFFSET_4EE41C[0]);
+        let half_offset = q(track_base, 0x8000);
+        if wheel == 1 || wheel == 3 {
+            z = z.wrapping_sub(half_offset);
+        } else {
+            z = z.wrapping_add(half_offset);
+        }
+    }
     Some([
         r0[0], r0[1], r0[2], 0, r1[0], r1[1], r1[2], 0, r2[0], r2[1], r2[2], 0, x, y, z, 0x1_0000,
     ])
+}
+
+/// One wheel node's local matrix (rows, translation at `[12..15]`), as
+/// `FUN_00439ee0` poses it.
+#[must_use]
+pub fn wheel_pose(
+    state: &WheelAnimationState,
+    input: &WheelPoseInput,
+    wheel: usize,
+    trig: &[i32],
+) -> Option<[i32; 16]> {
+    wheel_pose_with_modifiers(state, input, WheelPoseModifiers::default(), wheel, trig)
 }
 
 /// A matrix's rows and translation, for building the pose input.
@@ -1284,6 +1404,10 @@ mod tests {
             scale_52c: 0x011b_7000,
             upright_404: true,
             resting_700: false,
+            gear_kick_74c: 0,
+            gear_active: false,
+            time_step_4eac6c: 0x1_000b,
+            trig: None,
             constants,
         };
         step_body_roll_416760(&mut state, &input);
@@ -1355,5 +1479,89 @@ mod tests {
         let r2_len = length(vec([mid[8], mid[9], mid[10]]));
         assert!((r0_len - ONE).abs() <= 64);
         assert!((r2_len - ONE).abs() <= 64);
+    }
+
+    #[test]
+    fn wheel_pose_modifiers_cover_hovercraft_narrow_tyres_and_car_scale() {
+        let trig = build_sine_table();
+        let state = WheelAnimationState::REST;
+        let rest_rows = [[vec([ONE, 0, 0]), vec([0, ONE, 0]), vec([0, 0, ONE])]; 4];
+        let rest_translation = [
+            [0x1_0000, -0x4000, 0x8000],
+            [0x1_0000, -0x4000, -0x8000],
+            [-0x1_0000, -0x4000, 0x8000],
+            [-0x1_0000, -0x4000, -0x8000],
+        ];
+        let input = WheelPoseInput {
+            rest_rows,
+            rest_translation,
+            wheel_radius: 0x5000,
+            half_height_30: 0x5000,
+            steer_angle: 0x80,
+            setup_800: [0; 4],
+            rear_steer: false,
+            no_ride_offset: false,
+        };
+
+        // Narrow snow tyres (`tyre_type == 3`): row2 halved (`0x8000`), Z offset by `+-0x1333` for car 0 (`0x2666 / 2`).
+        let narrow0 = wheel_pose_with_modifiers(
+            &state,
+            &input,
+            WheelPoseModifiers {
+                hovercraft_fold: false,
+                narrow_snow_tyres: true,
+                car_id: 0,
+            },
+            0,
+            &trig,
+        )
+        .unwrap();
+        let narrow1 = wheel_pose_with_modifiers(
+            &state,
+            &input,
+            WheelPoseModifiers {
+                hovercraft_fold: false,
+                narrow_snow_tyres: true,
+                car_id: 0,
+            },
+            1,
+            &trig,
+        )
+        .unwrap();
+        assert!((length(vec([narrow0[8], narrow0[9], narrow0[10]])) - 0x8000).abs() <= 16);
+        assert_eq!(narrow0[14], 0x8000 + 0x1333);
+        assert_eq!(narrow1[14], -0x8000 - 0x1333);
+
+        // Hovercraft fold (`cfg[0x26] & 0x02`): rotates wheel 90 deg (`0x400` BAM) around row0 so row1 points along +-Z.
+        let hover0 = wheel_pose_with_modifiers(
+            &state,
+            &input,
+            WheelPoseModifiers {
+                hovercraft_fold: true,
+                narrow_snow_tyres: false,
+                car_id: 0,
+            },
+            0,
+            &trig,
+        )
+        .unwrap();
+        assert!(
+            hover0[5].abs() <= 16,
+            "hovercraft folded wheel row1.y should be ~0"
+        );
+        assert!((hover0[6].abs() - ONE).abs() <= 16);
+
+        // Car scale (`0x43a205`): factor = 0 gives 0.5x (`0x8000`), factor = ONE gives 1.0x (`0x1_0000`).
+        let base_mat = [
+            ONE, 0, 0, 0, 0, ONE, 0, 0, 0, 0, ONE, 0, 0, 0x2_0000, 0, ONE,
+        ];
+        let half_scaled = apply_car_scale_pose_43a205(&base_mat, 0, 0x6000);
+        assert_eq!(half_scaled[0], 0x8000);
+        assert_eq!(half_scaled[5], 0x8000);
+        assert_eq!(half_scaled[10], 0x8000);
+        assert_eq!(half_scaled[13], 0x2_0000);
+        let full_scaled = apply_car_scale_pose_43a205(&base_mat, ONE, 0x6000);
+        assert_eq!(full_scaled[0], ONE);
+        assert_eq!(full_scaled[13], 0x2_0000 + 0x3000);
     }
 }

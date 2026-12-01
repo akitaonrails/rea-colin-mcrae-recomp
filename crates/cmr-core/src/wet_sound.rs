@@ -230,10 +230,8 @@ pub fn set_wet_camera_mode<V: EngineVoices>(
                 voices.play(slot_base, channel, u32::MAX);
             }
         }
-        1 | 2 | 5 | 6 => {
-            if voices.playing(channel) {
-                voices.stop(channel);
-            }
+        1 | 2 | 5 | 6 if voices.playing(channel) => {
+            voices.stop(channel);
         }
         _ => {}
     }
