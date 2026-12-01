@@ -2,6 +2,16 @@
 
 All notable user-visible changes to this project are documented here.
 
+## [0.1.10] - 2026-12-01
+
+### Fixed
+
+- **Sold Out Software & budget CD re-release asset import ([#3](https://github.com/akitaonrails/rea-colin-mcrae-recomp/issues/3))**:
+  `cmr-assets` source verification now ignores publisher help/readme extras
+  (such as `ini/English/ReadMe.hlp`, `.cnt`, `.gid`) and benign OS folder
+  metadata (`Thumbs.db`, `desktop.ini`, `.DS_Store`) while keeping strict
+  SHA-256 verification on `Rally.exe` and all 5,162 expected game assets.
+
 ## [0.1.9] - 2026-12-01
 
 ### Added
