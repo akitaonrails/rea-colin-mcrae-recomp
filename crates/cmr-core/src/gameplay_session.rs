@@ -999,6 +999,15 @@ impl<'a> GameplaySession<'a> {
         self.wheel.as_ref().map(|wheel| wheel.wheel_setup_800)
     }
 
+    /// The active tyre compound variant (`car +0x758`, e.g. `3` for studded narrow
+    /// snow tyres), or `None` when tyre tables are not attached.
+    #[must_use]
+    pub fn tyre_variant_758(&self) -> Option<i32> {
+        self.wheel
+            .as_ref()
+            .and_then(|wheel| wheel.tyre.as_ref().map(|t| t.variant_758))
+    }
+
     /// What the reset dispatcher did on the last four-wheel tick.
     #[must_use]
     pub fn last_reset(&self) -> ResetOutcome {

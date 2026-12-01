@@ -32,8 +32,9 @@ use cmr_formats::riff_palette::PaletteEntry;
 use crate::c3d_software::{SoftwareC3dBitmapError, SoftwareC3dSampledTexture};
 use crate::c3d_software_raster::{
     SoftwareC3dComposeError, SoftwareC3dDepthBuffer, SoftwareC3dIndexedQuantization,
-    SoftwareC3dRasterError, SoftwareC3dTransformState, compose_root_c3d_indexed_copy_color_key,
-    compose_root_c3d_indexed_copy_no_blend, preflight_mesh_lod_prim,
+    SoftwareC3dRasterError, SoftwareC3dTransformState, compose_root_c3d_indexed_and_rgb565,
+    compose_root_c3d_indexed_copy_color_key, compose_root_c3d_indexed_copy_no_blend,
+    preflight_mesh_lod_prim, rgb565_quantize,
 };
 use crate::{SoftwarePresentedFrame, SoftwareRgba8Error};
 
@@ -64,6 +65,7 @@ pub struct StageSceneFrame {
     depth: SoftwareC3dDepthBuffer,
     stats: StageSceneFrameStats,
     rgba8: Option<Vec<u8>>,
+    rgb565_target: bool,
 }
 
 impl StageSceneFrame {
@@ -91,6 +93,7 @@ impl StageSceneFrame {
             depth,
             stats: StageSceneFrameStats::default(),
             rgba8: None,
+            rgb565_target: false,
         }
     }
 
@@ -100,7 +103,23 @@ impl StageSceneFrame {
     #[must_use]
     pub fn with_rgba8(mut self, rgba8: Vec<u8>) -> Self {
         self.rgba8 = Some(rgba8);
+        self.rgb565_target = false;
         self
+    }
+
+    /// Enables a 16-bit Direct3D 5 `R5G6B5` render-target plane initialized from
+    /// the current indexed pixels and palette if not already present.
+    pub fn enable_rgb565_surface(&mut self) {
+        self.rgb565_target = true;
+        if self.rgba8.is_none() {
+            let mut buf = Vec::with_capacity(self.pixels.len() * 4);
+            for &idx in &self.pixels {
+                let e = self.palette[usize::from(idx)];
+                let [r, g, b] = rgb565_quantize([e.red, e.green, e.blue]);
+                buf.extend_from_slice(&[r, g, b, 0xff]);
+            }
+            self.rgba8 = Some(buf);
+        }
     }
 
     /// The frame extent `[width, height]`.
@@ -195,14 +214,34 @@ impl StageSceneFrame {
                 background: background.extent,
             });
         }
-        for ((pixel, depth), background_pixel) in self
+        let bg_rgba = background.rgba8.as_deref();
+        let bg_pal = &*background.palette;
+        let quant565 = self.rgb565_target;
+        let mut fg_rgba = self.rgba8.as_deref_mut();
+        for (i, ((pixel, depth), &background_pixel)) in self
             .pixels
             .iter_mut()
             .zip(self.depth.values())
             .zip(background.pixels.iter())
+            .enumerate()
         {
             if *depth == 1.0 {
-                *pixel = *background_pixel;
+                *pixel = background_pixel;
+                if let Some(rgba) = fg_rgba.as_deref_mut()
+                    && let Some(dst) = rgba.get_mut(i * 4..i * 4 + 4)
+                {
+                    if let Some(src) = bg_rgba.and_then(|b| b.get(i * 4..i * 4 + 4)) {
+                        dst.copy_from_slice(src);
+                    } else {
+                        let e = bg_pal[usize::from(background_pixel)];
+                        let [r, g, b] = if quant565 {
+                            rgb565_quantize([e.red, e.green, e.blue])
+                        } else {
+                            [e.red, e.green, e.blue]
+                        };
+                        dst.copy_from_slice(&[r, g, b, 0xff]);
+                    }
+                }
             }
         }
         self.add_stats(background);
@@ -270,6 +309,7 @@ impl StageSceneFrame {
                 },
             )?;
             let pixels = &mut self.pixels;
+            let quant565 = self.rgb565_target;
             let mut rgba8 = self.rgba8.as_deref_mut();
             for (&at, &level) in &per_shadow_levels {
                 let under = pixels[at];
@@ -283,9 +323,17 @@ impl StageSceneFrame {
                 if let Some(rgba) = rgba8.as_deref_mut()
                     && let Some(px) = rgba.get_mut(at * 4..at * 4 + 4)
                 {
-                    px[0] = (f32::from(px[0]) * keep).round() as u8;
-                    px[1] = (f32::from(px[1]) * keep).round() as u8;
-                    px[2] = (f32::from(px[2]) * keep).round() as u8;
+                    let mut out = [
+                        (f32::from(px[0]) * keep).round() as u8,
+                        (f32::from(px[1]) * keep).round() as u8,
+                        (f32::from(px[2]) * keep).round() as u8,
+                    ];
+                    if quant565 {
+                        out = rgb565_quantize(out);
+                    }
+                    px[0] = out[0];
+                    px[1] = out[1];
+                    px[2] = out[2];
                 }
             }
         }
@@ -338,6 +386,7 @@ impl StageSceneFrame {
             let texture = sprite.texture;
             let (tw, th) = (texture.width as usize, texture.height as usize);
             let pixels = &mut self.pixels;
+            let quant565 = self.rgb565_target;
             let mut rgba8 = self.rgba8.as_deref_mut();
             let grey = u32::from(sprite.grey);
             let alpha = sprite.alpha;
@@ -370,11 +419,20 @@ impl StageSceneFrame {
                     if let Some(rgba) = rgba8.as_deref_mut()
                         && let Some(px) = rgba.get_mut(at * 4..at * 4 + 4)
                     {
+                        let src = if quant565 { rgb565_quantize(rgb) } else { rgb };
                         let a = u16::from(alpha);
                         let inv = 255 - a;
-                        px[0] = ((u16::from(rgb[0]) * a + u16::from(px[0]) * inv) / 255) as u8;
-                        px[1] = ((u16::from(rgb[1]) * a + u16::from(px[1]) * inv) / 255) as u8;
-                        px[2] = ((u16::from(rgb[2]) * a + u16::from(px[2]) * inv) / 255) as u8;
+                        let mut out = [
+                            ((u16::from(src[0]) * a + u16::from(px[0]) * inv) / 255) as u8,
+                            ((u16::from(src[1]) * a + u16::from(px[1]) * inv) / 255) as u8,
+                            ((u16::from(src[2]) * a + u16::from(px[2]) * inv) / 255) as u8,
+                        ];
+                        if quant565 {
+                            out = rgb565_quantize(out);
+                        }
+                        px[0] = out[0];
+                        px[1] = out[1];
+                        px[2] = out[2];
                     }
                 },
             )?;
@@ -430,6 +488,7 @@ impl StageSceneFrame {
             let (tw, th) = (texture.width as usize, texture.height as usize);
             let depth = &self.depth;
             let pixels = &mut self.pixels;
+            let quant565 = self.rgb565_target;
             let mut rgba8 = self.rgba8.as_deref_mut();
             let scale = u32::from(sprite.alpha);
             crate::c3d_software_raster::rasterize_c3d_fragments_untextured_no_zwrite(
@@ -477,9 +536,17 @@ impl StageSceneFrame {
                     if let Some(rgba) = rgba8.as_deref_mut()
                         && let Some(px) = rgba.get_mut(at * 4..at * 4 + 4)
                     {
-                        px[0] = px[0].saturating_add(add_rgb[0]);
-                        px[1] = px[1].saturating_add(add_rgb[1]);
-                        px[2] = px[2].saturating_add(add_rgb[2]);
+                        let mut out = [
+                            px[0].saturating_add(add_rgb[0]),
+                            px[1].saturating_add(add_rgb[1]),
+                            px[2].saturating_add(add_rgb[2]),
+                        ];
+                        if quant565 {
+                            out = rgb565_quantize(out);
+                        }
+                        px[0] = out[0];
+                        px[1] = out[1];
+                        px[2] = out[2];
                     }
                 },
             )?;
@@ -597,13 +664,22 @@ impl StageSceneFrame {
                 }
                 let under = self.pixels[at];
                 self.pixels[at] = lut[gi][usize::from(under)];
+                let quant565 = self.rgb565_target;
                 if let Some(rgba) = self.rgba8.as_deref_mut()
                     && let Some(px) = rgba.get_mut(at * 4..at * 4 + 4)
                 {
                     let g32 = u32::from(g);
-                    px[0] = ((u32::from(px[0]) * g32) / 255) as u8;
-                    px[1] = ((u32::from(px[1]) * g32) / 255) as u8;
-                    px[2] = ((u32::from(px[2]) * g32) / 255) as u8;
+                    let mut out = [
+                        ((u32::from(px[0]) * g32) / 255) as u8,
+                        ((u32::from(px[1]) * g32) / 255) as u8,
+                        ((u32::from(px[2]) * g32) / 255) as u8,
+                    ];
+                    if quant565 {
+                        out = rgb565_quantize(out);
+                    }
+                    px[0] = out[0];
+                    px[1] = out[1];
+                    px[2] = out[2];
                 }
             }
         }
@@ -655,6 +731,7 @@ impl StageSceneFrame {
             )?;
             let depth = &self.depth;
             let pixels = &mut self.pixels;
+            let quant565 = self.rgb565_target;
             let mut rgba8 = self.rgba8.as_deref_mut();
             crate::c3d_software_raster::rasterize_c3d_fragments_untextured_no_zwrite(
                 &batch,
@@ -677,11 +754,20 @@ impl StageSceneFrame {
                     if let Some(rgba) = rgba8.as_deref_mut()
                         && let Some(px) = rgba.get_mut(at * 4..at * 4 + 4)
                     {
+                        let src = if quant565 { rgb565_quantize(rgb) } else { rgb };
                         let a16 = u16::from(alpha);
                         let inv = 255 - a16;
-                        px[0] = ((u16::from(rgb[0]) * a16 + u16::from(px[0]) * inv) / 255) as u8;
-                        px[1] = ((u16::from(rgb[1]) * a16 + u16::from(px[1]) * inv) / 255) as u8;
-                        px[2] = ((u16::from(rgb[2]) * a16 + u16::from(px[2]) * inv) / 255) as u8;
+                        let mut out = [
+                            ((u16::from(src[0]) * a16 + u16::from(px[0]) * inv) / 255) as u8,
+                            ((u16::from(src[1]) * a16 + u16::from(px[1]) * inv) / 255) as u8,
+                            ((u16::from(src[2]) * a16 + u16::from(px[2]) * inv) / 255) as u8,
+                        ];
+                        if quant565 {
+                            out = rgb565_quantize(out);
+                        }
+                        px[0] = out[0];
+                        px[1] = out[1];
+                        px[2] = out[2];
                     }
                 },
             )?;
@@ -703,19 +789,98 @@ impl StageSceneFrame {
                 background: other.extent,
             });
         }
-        for ((pixel, depth), (other_pixel, other_depth)) in self
+        let other_rgba = other.rgba8.as_deref();
+        let other_pal = &*other.palette;
+        let quant565 = self.rgb565_target;
+        let mut self_rgba = self.rgba8.as_deref_mut();
+        for (i, ((pixel, depth), (&other_pixel, &other_depth))) in self
             .pixels
             .iter_mut()
             .zip(self.depth.values_mut())
             .zip(other.pixels.iter().zip(other.depth.values()))
+            .enumerate()
         {
-            if other_depth <= depth {
-                *pixel = *other_pixel;
-                *depth = *other_depth;
+            if other_depth <= *depth {
+                *pixel = other_pixel;
+                *depth = other_depth;
+                if other_depth < 1.0
+                    && let Some(rgba) = self_rgba.as_deref_mut()
+                    && let Some(dst) = rgba.get_mut(i * 4..i * 4 + 4)
+                {
+                    if let Some(src) = other_rgba.and_then(|b| b.get(i * 4..i * 4 + 4)) {
+                        let rgb = if quant565 {
+                            rgb565_quantize([src[0], src[1], src[2]])
+                        } else {
+                            [src[0], src[1], src[2]]
+                        };
+                        dst.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 0xff]);
+                    } else {
+                        let e = other_pal[usize::from(other_pixel)];
+                        let rgb = if quant565 {
+                            rgb565_quantize([e.red, e.green, e.blue])
+                        } else {
+                            [e.red, e.green, e.blue]
+                        };
+                        dst.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 0xff]);
+                    }
+                }
             }
         }
         self.add_stats(other);
         Ok(self)
+    }
+
+    /// Overlays an opaque near-camera foreground layer (such as the `0.1 m`
+    /// near-plane 3D driver cockpit interior `FUN_004447d0`) over this frame:
+    /// every pixel of `foreground` that wrote depth (`depth < 1.0`) replaces the
+    /// underlying indexed and `rgba8` pixel.
+    pub fn overlay_opaque_foreground(
+        &mut self,
+        foreground: &StageSceneFrame,
+    ) -> Result<(), StageSceneComposeError> {
+        if self.extent != foreground.extent {
+            return Err(StageSceneComposeError::LayerExtentMismatch {
+                foreground: foreground.extent,
+                background: self.extent,
+            });
+        }
+        let fg_rgba = foreground.rgba8.as_deref();
+        let fg_pal = &*foreground.palette;
+        let quant565 = self.rgb565_target;
+        let mut self_rgba = self.rgba8.as_deref_mut();
+        for (i, ((pixel, &fg_pixel), &fg_depth)) in self
+            .pixels
+            .iter_mut()
+            .zip(foreground.pixels.iter())
+            .zip(foreground.depth.values())
+            .enumerate()
+        {
+            if fg_depth < 1.0 {
+                *pixel = fg_pixel;
+                if let Some(rgba) = self_rgba.as_deref_mut()
+                    && let Some(dst) = rgba.get_mut(i * 4..i * 4 + 4)
+                {
+                    if let Some(src) = fg_rgba.and_then(|b| b.get(i * 4..i * 4 + 4)) {
+                        let rgb = if quant565 {
+                            rgb565_quantize([src[0], src[1], src[2]])
+                        } else {
+                            [src[0], src[1], src[2]]
+                        };
+                        dst.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 0xff]);
+                    } else {
+                        let e = fg_pal[usize::from(fg_pixel)];
+                        let rgb = if quant565 {
+                            rgb565_quantize([e.red, e.green, e.blue])
+                        } else {
+                            [e.red, e.green, e.blue]
+                        };
+                        dst.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 0xff]);
+                    }
+                }
+            }
+        }
+        self.add_stats(foreground);
+        Ok(())
     }
 }
 
@@ -835,6 +1000,59 @@ where
         quantization,
         projection,
         None,
+        false,
+        resolve_texture,
+    )
+}
+
+/// Composes a stage scene into both the 8-bit indexed oracle plane and a 16-bit
+/// `R5G6B5` render-target plane (`rgba8`) using each texture's own palette.
+pub fn compose_stage_scene_frame_rgb565<'tex, R>(
+    scene: &StageScene<'_>,
+    camera_world_q16: &[i32; 16],
+    extent: [u16; 2],
+    active_palette: &[PaletteEntry; 256],
+    quantization: SoftwareC3dIndexedQuantization,
+    resolve_texture: R,
+) -> Result<StageSceneFrame, StageSceneComposeError>
+where
+    R: FnMut(i16) -> Option<&'tex SoftwareC3dSampledTexture>,
+{
+    compose_stage_scene_frame_profile(
+        scene,
+        camera_world_q16,
+        extent,
+        active_palette,
+        quantization,
+        cmr_core::c3d_camera::gameplay_projection_default(extent[0], extent[1]),
+        None,
+        true,
+        resolve_texture,
+    )
+}
+
+/// Composes a stage scene with custom projection into both indexed and 16-bit `R5G6B5` planes.
+pub fn compose_stage_scene_frame_with_projection_rgb565<'tex, R>(
+    scene: &StageScene<'_>,
+    camera_world_q16: &[i32; 16],
+    extent: [u16; 2],
+    active_palette: &[PaletteEntry; 256],
+    quantization: SoftwareC3dIndexedQuantization,
+    projection: (f32, f32, f32, f32),
+    resolve_texture: R,
+) -> Result<StageSceneFrame, StageSceneComposeError>
+where
+    R: FnMut(i16) -> Option<&'tex SoftwareC3dSampledTexture>,
+{
+    compose_stage_scene_frame_profile(
+        scene,
+        camera_world_q16,
+        extent,
+        active_palette,
+        quantization,
+        projection,
+        None,
+        true,
         resolve_texture,
     )
 }
@@ -861,6 +1079,62 @@ where
         quantization,
         cmr_core::c3d_camera::gameplay_projection_default(extent[0], extent[1]),
         Some(color_key),
+        false,
+        resolve_texture,
+    )
+}
+
+/// Color-keyed world graph composition writing both indexed and 16-bit `R5G6B5` planes.
+pub fn compose_stage_scene_frame_color_key_rgb565<'tex, R>(
+    scene: &StageScene<'_>,
+    camera_world_q16: &[i32; 16],
+    extent: [u16; 2],
+    active_palette: &[PaletteEntry; 256],
+    quantization: SoftwareC3dIndexedQuantization,
+    color_key: u8,
+    resolve_texture: R,
+) -> Result<StageSceneFrame, StageSceneComposeError>
+where
+    R: FnMut(i16) -> Option<&'tex SoftwareC3dSampledTexture>,
+{
+    compose_stage_scene_frame_profile(
+        scene,
+        camera_world_q16,
+        extent,
+        active_palette,
+        quantization,
+        cmr_core::c3d_camera::gameplay_projection_default(extent[0], extent[1]),
+        Some(color_key),
+        true,
+        resolve_texture,
+    )
+}
+
+/// Color-keyed world graph composition with an explicit projection tuple (such as
+/// `COCKPIT_Z_NEAR = 0.1 m` for `FUN_00444ba0` 3D cockpit interiors) and `R5G6B5` plane.
+#[allow(clippy::too_many_arguments)]
+pub fn compose_stage_scene_frame_color_key_with_projection_rgb565<'tex, R>(
+    scene: &StageScene<'_>,
+    camera_world_q16: &[i32; 16],
+    extent: [u16; 2],
+    active_palette: &[PaletteEntry; 256],
+    quantization: SoftwareC3dIndexedQuantization,
+    projection: (f32, f32, f32, f32),
+    color_key: Option<u8>,
+    resolve_texture: R,
+) -> Result<StageSceneFrame, StageSceneComposeError>
+where
+    R: FnMut(i16) -> Option<&'tex SoftwareC3dSampledTexture>,
+{
+    compose_stage_scene_frame_profile(
+        scene,
+        camera_world_q16,
+        extent,
+        active_palette,
+        quantization,
+        projection,
+        color_key,
+        true,
         resolve_texture,
     )
 }
@@ -874,13 +1148,26 @@ fn compose_stage_scene_frame_profile<'tex, R>(
     quantization: SoftwareC3dIndexedQuantization,
     projection: (f32, f32, f32, f32),
     color_key: Option<u8>,
+    rgb565_target: bool,
     mut resolve_texture: R,
 ) -> Result<StageSceneFrame, StageSceneComposeError>
 where
     R: FnMut(i16) -> Option<&'tex SoftwareC3dSampledTexture>,
 {
     let [width, height] = extent;
-    let mut pixels = vec![0u8; usize::from(width) * usize::from(height)];
+    let pixel_count = usize::from(width) * usize::from(height);
+    let mut pixels = vec![0u8; pixel_count];
+    let mut rgba8 = if rgb565_target {
+        let bg = active_palette[0];
+        let [r, g, b] = rgb565_quantize([bg.red, bg.green, bg.blue]);
+        let mut buf = Vec::with_capacity(pixel_count * 4);
+        for _ in 0..pixel_count {
+            buf.extend_from_slice(&[r, g, b, 0xff]);
+        }
+        Some(buf)
+    } else {
+        None
+    };
     let mut depth = SoftwareC3dDepthBuffer::new_far(extent)?;
     let mut stats = StageSceneFrameStats::default();
 
@@ -923,7 +1210,19 @@ where
                 prim.indices()
             };
             let batch = preflight_mesh_lod_prim(prim.unique_entries_32(), indices, transforms)?;
-            let outcome = if let Some(color_key) = color_key {
+            let outcome = if rgb565_target {
+                compose_root_c3d_indexed_and_rgb565(
+                    &batch,
+                    texture,
+                    &mut depth,
+                    extent,
+                    &mut pixels,
+                    rgba8.as_deref_mut(),
+                    active_palette,
+                    quantization,
+                    color_key,
+                )?
+            } else if let Some(color_key) = color_key {
                 compose_root_c3d_indexed_copy_color_key(
                     &batch,
                     texture,
@@ -957,7 +1256,8 @@ where
         palette: Box::new(*active_palette),
         depth,
         stats,
-        rgba8: None,
+        rgba8,
+        rgb565_target,
     })
 }
 
@@ -1045,7 +1345,75 @@ mod tests {
                 ..StageSceneFrameStats::default()
             },
             rgba8: None,
+            rgb565_target: false,
         }
+    }
+
+    #[test]
+    fn rgb565_surface_preserves_intermediate_blend_and_foreground_overlay() {
+        // Build a 2-entry black/white palette where 8-bit quantization can only pick 0 or 255,
+        // while 16-bit R5G6B5 preserves intermediate grey/colour shades across blends and overlays.
+        let mut pal = [PaletteEntry {
+            red: 0,
+            green: 0,
+            blue: 0,
+            flags: 0,
+        }; 256];
+        pal[1] = PaletteEntry {
+            red: 255,
+            green: 255,
+            blue: 255,
+            flags: 0,
+        };
+        let mut base = StageSceneFrame::from_parts(
+            [16, 16],
+            vec![1; 256],
+            pal,
+            SoftwareC3dDepthBuffer::from_test_values([16, 16], &[0.8; 256]),
+        );
+        base.enable_rgb565_surface();
+        let cam = [
+            0x1_0000, 0, 0, 0, 0, 0x1_0000, 0, 0, 0, 0, 0x1_0000, 0, 0, 0, 0, 0x1_0000,
+        ];
+        // Translucent 50% red triangle in front of camera (`z = 2.0`).
+        let tri = [(
+            [[-2.0, -2.0, 2.0], [2.0, -2.0, 2.0], [0.0, 2.0, 2.0]],
+            [0x80ff_0000; 3],
+        )];
+        base.blend_coloured_triangles(&cam, &tri).unwrap();
+        let presented = base.to_presented_frame().unwrap();
+        let rgba = presented.expand_rgba8().unwrap();
+        let center = (8 * 16 + 8) * 4;
+        // White (255,255,255) blended 50% with red (255,0,0) -> ~(255, 127, 127) quantized to R5G6B5,
+        // NOT collapsed to pure black (0,0,0) or pure white (255,255,255).
+        assert_eq!(rgba.pixels()[center], 255);
+        assert!(rgba.pixels()[center + 1] > 100 && rgba.pixels()[center + 1] < 150);
+        assert!(rgba.pixels()[center + 2] > 100 && rgba.pixels()[center + 2] < 150);
+
+        // Foreground cockpit overlay (`depth < 1.0`) overwrites only covered pixels in RGB565.
+        let mut fg = StageSceneFrame::from_parts(
+            [16, 16],
+            vec![0; 256],
+            pal,
+            SoftwareC3dDepthBuffer::from_test_values(
+                [16, 16],
+                &std::array::from_fn::<f32, 256, _>(|i| if i == 0 { 0.2 } else { 1.0 }),
+            ),
+        );
+        fg.rgba8 = Some(
+            (0..256)
+                .flat_map(|i| {
+                    if i == 0 {
+                        [200_u8, 40, 20, 255]
+                    } else {
+                        [0, 0, 0, 255]
+                    }
+                })
+                .collect(),
+        );
+        base.overlay_opaque_foreground(&fg).unwrap();
+        let over_rgba = base.to_presented_frame().unwrap().expand_rgba8().unwrap();
+        assert_eq!(&over_rgba.pixels()[0..3], &rgb565_quantize([200, 40, 20]));
     }
 
     #[test]
